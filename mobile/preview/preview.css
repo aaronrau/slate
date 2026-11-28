@@ -44,6 +44,8 @@ th,tbody tr:nth-child(even) { background: var(--surface); }
 .diagram-view { overflow: auto; max-height: 70vh; }
 .diagram-view > svg { display: block; max-width: none; background: transparent; }
 .diagram-view.pannable { cursor: grab; -webkit-user-select: none; user-select: none; }
+.diagram-view.direct-pan { position: relative; overflow: hidden; touch-action: none; cursor: grab; user-select: none; }
+.diagram-view.direct-pan > svg { position: absolute; inset: 0 auto auto 0; }
 .diagram-view.dragging { cursor: grabbing; }
 .diagram-tools {
   position: absolute; top: .3rem; inset-inline-end: .3rem; display: flex;

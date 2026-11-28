@@ -80,7 +80,8 @@ public final class EditorTest extends ActivityInstrumentationTestCase2<MainActiv
         ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
         ContentValues metadata = new ContentValues();
         metadata.put(MediaStore.MediaColumns.DISPLAY_NAME, "Slate test " + System.nanoTime() + ext);
-        metadata.put(MediaStore.MediaColumns.MIME_TYPE, ext.equals(".md") ? "text/markdown" : "text/plain");
+        metadata.put(MediaStore.MediaColumns.MIME_TYPE, ext.equals(".md") ? "text/markdown" :
+            ext.equals(".html") ? "text/html" : "text/plain");
         metadata.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/");
         metadata.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, metadata);
@@ -274,5 +275,143 @@ public final class EditorTest extends ActivityInstrumentationTestCase2<MainActiv
             resolver.delete(a, null, null);
             resolver.delete(b, null, null);
         }
+    }
+
+    public void testOfflineHtmlPreviewAndUnsavedEdits() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        String text = "<!doctype html><meta charset=utf-8><title>Saved page</title>" +
+            "<script>document.title='Script ran'</script><h1>Local HTML</h1>";
+        Uri uri = create(".html", text.getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, uri));
+            getActivity();
+            await("rendering saved HTML with scripts disabled", () -> {
+                HtmlPreviewPane web = view(HtmlPreviewPane.class, null);
+                return web != null && !web.getSettings().getJavaScriptEnabled() && "Saved page".equals(web.getTitle());
+            });
+            HtmlPreviewPane original = onUi(() -> view(HtmlPreviewPane.class, null));
+            onUi(() -> view(Button.class, "Switch preview").performClick());
+            await("switching to editable HTML source", () -> view(EditText.class, null) != null &&
+                view(EditText.class, null).getText().toString().equals(text));
+            onUi(() -> view(Button.class, "Switch preview").performClick());
+            await("reusing the unchanged HTML preview", () -> view(HtmlPreviewPane.class, null) == original &&
+                "Saved page".equals(original.getTitle()));
+            onUi(() -> view(Button.class, "Switch preview").performClick());
+            onUi(() -> {
+                EditText editor = view(EditText.class, null);
+                int offset = text.indexOf("Saved page");
+                editor.getText().replace(offset, offset + "Saved page".length(), "Unsaved page");
+                view(Button.class, "Switch preview").performClick();
+                return null;
+            });
+            await("rendering unsaved HTML edits", () -> view(HtmlPreviewPane.class, null) == original &&
+                "Unsaved page".equals(original.getTitle()));
+            try (InputStream input = resolver.openInputStream(uri); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] block = new byte[8192]; int n;
+                while ((n = input.read(block)) >= 0) bytes.write(block, 0, n);
+                assertEquals(text, new String(bytes.toByteArray(), UTF_8));
+            }
+        } finally { resolver.delete(uri, null, null); }
+    }
+
+    public void testMermaidNativeZoomAndTouchPan() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        Uri uri = create(".md", ("# Diagram\n\n```mermaid\nsequenceDiagram\n" +
+            "Alice->>Bob: A message with an intentionally wide caption for mobile preview\n" +
+            "Bob-->>Alice: Received\n```\n").getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, uri));
+            getActivity();
+            await("opening Markdown", () -> view(PreviewPane.class, null) != null);
+            PreviewPane web = onUi(() -> view(PreviewPane.class, null));
+            AtomicReference<String> state = new AtomicReference<>("");
+            await("sequence diagram opens at 100%", () -> {
+                web.evaluateJavascript("document.querySelector('.diagram-view.direct-pan')?.dataset.scale", state::set);
+                return "\"1\"".equals(state.get());
+            });
+            onUi(() -> { web.evaluateJavascript("document.querySelector('[data-zoom=in]').click()", null); return null; });
+            await("zooming the vector diagram", () -> {
+                web.evaluateJavascript("document.querySelector('.diagram-view').dataset.scale", state::set);
+                return "\"1.25\"".equals(state.get());
+            });
+            onUi(() -> {
+                web.evaluateJavascript("document.querySelector('.diagram-view').scrollIntoView(); null", null);
+                return null;
+            });
+            Thread.sleep(200);
+            state.set("");
+            await("locating the diagram on screen", () -> {
+                web.evaluateJavascript("(()=>{const r=document.querySelector('.diagram-view').getBoundingClientRect();" +
+                    "return [r.left+r.width/2,r.top+r.height/3,innerWidth,document.querySelector('.diagram-view > svg').style.transform]})()", state::set);
+                return state.get().startsWith("[");
+            });
+            org.json.JSONArray point = new org.json.JSONArray(state.get());
+            int[] location = new int[2];
+            float density = onUi(() -> { web.getLocationOnScreen(location); return web.getWidth() / (float) point.getDouble(2); });
+            float x = location[0] + (float)point.getDouble(0) * density;
+            float y = location[1] + (float)point.getDouble(1) * density;
+            long start = android.os.SystemClock.uptimeMillis();
+            sendTouch(start, MotionEvent.ACTION_DOWN, x, y);
+            for (int step = 1; step <= 4; step++) {
+                Thread.sleep(35);
+                sendTouch(start, MotionEvent.ACTION_MOVE, x + 6 * density * step, y + 9 * density * step);
+            }
+            sendTouch(start, MotionEvent.ACTION_UP, x + 24 * density, y + 36 * density);
+            String original = point.getString(3);
+            state.set("");
+            await("moving the diagram with a downward touch drag", () -> {
+                web.evaluateJavascript("document.querySelector('.diagram-view > svg').style.transform", state::set);
+                return state.get().contains("translate(") && !org.json.JSONObject.quote(original).equals(state.get());
+            });
+            onUi(() -> { web.evaluateJavascript("document.querySelector('[data-zoom=reset]').click()", null); return null; });
+            await("resetting diagram position and zoom", () -> {
+                web.evaluateJavascript("[document.querySelector('.diagram-view').dataset.scale," +
+                    "document.querySelector('.diagram-view > svg').style.transform]", state::set);
+                return "[\"1\",\"translate(0px, 0px)\"]".equals(state.get());
+            });
+            start = android.os.SystemClock.uptimeMillis();
+            sendTouch(start, MotionEvent.ACTION_DOWN, x - 18 * density, y);
+            sendPinch(start, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), x, y, 18 * density);
+            for (int step = 1; step <= 4; step++) {
+                Thread.sleep(35);
+                sendPinch(start, MotionEvent.ACTION_MOVE, x, y, (18 + step * 4) * density);
+            }
+            sendPinch(start, MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), x, y, 34 * density);
+            sendTouch(start, MotionEvent.ACTION_UP, x - 34 * density, y);
+            state.set("");
+            await("zooming the diagram with a two-finger pinch", () -> {
+                web.evaluateJavascript("Number(document.querySelector('.diagram-view').dataset.scale)", state::set);
+                try { return Double.parseDouble(state.get()) > 1.25; }
+                catch (NumberFormatException ignored) { return false; }
+            });
+        } finally { resolver.delete(uri, null, null); }
+    }
+
+    private void sendTouch(long down, int action, float x, float y) {
+        MotionEvent touch = MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, x, y, 0);
+        touch.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try { getInstrumentation().sendPointerSync(touch); }
+        finally { touch.recycle(); }
+    }
+
+    private void sendPinch(long down, int action, float x, float y, float radius) {
+        MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[2];
+        MotionEvent.PointerCoords[] coordinates = new MotionEvent.PointerCoords[2];
+        for (int i = 0; i < 2; i++) {
+            properties[i] = new MotionEvent.PointerProperties();
+            properties[i].id = i;
+            properties[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coordinates[i] = new MotionEvent.PointerCoords();
+            coordinates[i].x = x + (i == 0 ? -radius : radius);
+            coordinates[i].y = y;
+            coordinates[i].pressure = 1;
+            coordinates[i].size = 1;
+        }
+        MotionEvent touch = MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, 2,
+            properties, coordinates, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try { getInstrumentation().sendPointerSync(touch); }
+        finally { touch.recycle(); }
     }
 }

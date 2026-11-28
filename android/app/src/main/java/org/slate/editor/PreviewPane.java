@@ -40,7 +40,7 @@ final class PreviewPane extends WebView {
 
     void render(String source, Appearance theme) {
         setBackgroundColor(theme.background());
-        script = "window.slatePreview.render(" + JSONObject.quote(source) + "," + theme.json() + ")";
+        script = "window.slatePreview.render(" + JSONObject.quote(source) + "," + theme.json() + ",true)";
         if (ready) evaluateJavascript(script, null);
     }
 }

@@ -45,6 +45,10 @@ public final class MainActivity extends Activity {
     private TextView brand, status;
     private SourceEditor editor;
     private PreviewPane preview;
+    private HtmlPreviewPane htmlPreview;
+    private EditorFile htmlFile;
+    private Uri htmlUri;
+    private long editVersion, htmlVersion = -1;
     private SeekBar seek;
     private TabAdapter tabAdapter;
     private final ArrayDeque<Change> undo = new ArrayDeque<>(), redo = new ArrayDeque<>();
@@ -127,7 +131,7 @@ public final class MainActivity extends Activity {
         brand.setPadding(dp(6), 0, 0, 0);
         brand.setSingleLine();
         toolbar.addView(brand, flex());
-        mode = button(toolbar, "Preview", "Switch Markdown view", this::togglePreview);
+        mode = button(toolbar, "Preview", "Switch preview", this::togglePreview);
         save = button(toolbar, "Save", "Save file", () -> save(false, null));
         more = button(toolbar, "⋮", "More options", this::menu);
         more.setTextSize(22);
@@ -363,6 +367,8 @@ public final class MainActivity extends Activity {
         String n = file.name.toLowerCase(Locale.ROOT);
         return n.endsWith(".md") || n.endsWith(".markdown") || n.endsWith(".mdown");
     }
+    private boolean html() { return HtmlPreviewPane.isHtml(file.name); }
+    private boolean previewable() { return markdown() || html(); }
     private long caret() {
         if (previewing) return start;
         int point = Math.max(0, Math.min(editor.getSelectionStart(), pageText.length()));
@@ -379,6 +385,11 @@ public final class MainActivity extends Activity {
     }
 
     private void showPage(long offset, int selectedBytes, boolean atPageStart) {
+        if (previewing && html()) { showHtml(offset); return; }
+        if (htmlPreview != null) {
+            if (htmlFile != file || !html()) removeHtmlPreview();
+            else htmlPreview.setVisibility(View.GONE);
+        }
         long size = file.document.size();
         long point = Math.max(0, Math.min(size, offset));
         int unit = previewing ? PREVIEW_PAGE : SOURCE_PAGE;
@@ -427,6 +438,51 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void showHtml(long offset) {
+        removePreview();
+        ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(editor.getWindowToken(), 0);
+        editor.setVisibility(View.GONE);
+        long size = file.document.size();
+        start = Math.max(0, Math.min(size, offset));
+        end = size;
+        readable = true;
+        wholeSelection = false;
+        if (htmlPreview != null && htmlFile == file && editVersion == htmlVersion &&
+            java.util.Objects.equals(htmlUri, file.uri)) {
+            htmlPreview.setVisibility(View.VISIBLE);
+            refresh();
+            return;
+        }
+        if (htmlPreview != null) htmlPreview.setVisibility(View.GONE);
+        EditorFile opened = file;
+        runIO("Loading HTML…", () -> size <= HtmlPreviewPane.LIMIT ? opened.document.read(0, (int)size) : null,
+            bytes -> {
+                if (htmlPreview == null) {
+                    htmlPreview = new HtmlPreviewPane(this, target -> requestOpen(target, -1, 0, null));
+                    body.addView(htmlPreview, -1, -1);
+                }
+                htmlFile = opened;
+                htmlUri = opened.uri;
+                htmlVersion = editVersion;
+                htmlPreview.render(opened.uri, opened.name, workspace.searchFolders(), bytes);
+                htmlPreview.setVisibility(View.VISIBLE);
+            });
+    }
+
+    private void removeHtmlPreview() {
+        if (htmlPreview == null) return;
+        body.removeView(htmlPreview);
+        htmlPreview.destroy();
+        htmlPreview = null;
+        htmlFile = null;
+        htmlUri = null;
+    }
+
+    private void reloadHtml() {
+        htmlVersion = -1;
+        showHtml(start);
+    }
+
     private void removePreview() {
         if (preview != null) {
             body.removeView(preview);
@@ -437,11 +493,11 @@ public final class MainActivity extends Activity {
 
     private void refresh() {
         long size = file.document.size();
-        boolean pages = start != 0 || end < size;
+        boolean pages = !(previewing && html()) && (start != 0 || end < size);
         status.setText(busy ? operation : (file.dirty ? "• " : "") + (currentTab == 0 || !pages ? file.name + "  ·  " : "")
             + (wholeSelection ? "All bytes selected" : pages ? start + "–" + end + " of " + size : size + " bytes")
             + (!readable ? "  ·  Invalid UTF-8 (read only)" : ""));
-        mode.setVisibility(markdown() ? View.VISIBLE : View.GONE);
+        mode.setVisibility(previewable() ? View.VISIBLE : View.GONE);
         mode.setText(previewing ? "Source" : "Preview");
         previous.setVisibility(pages ? View.VISIBLE : View.GONE);
         next.setVisibility(pages ? View.VISIBLE : View.GONE);
@@ -485,6 +541,7 @@ public final class MainActivity extends Activity {
         try {
             if (global && removed < HISTORY_BYTES) erased = file.document.read(0, (int)removed);
             file.document.replace(offset, removed, added);
+            ++editVersion;
             record(offset, removed, erased, added);
             file.dirty = true;
             end += added.length - removed;
@@ -516,6 +573,7 @@ public final class MainActivity extends Activity {
         byte[] insert = backwards ? edit.before : edit.after;
         try {
             file.document.replace(edit.offset, remove.length, insert);
+            ++editVersion;
             from.removeLast();
             (backwards ? redo : undo).add(edit);
             undoBytes += backwards ? -edit.cost() : edit.cost();
@@ -579,6 +637,7 @@ public final class MainActivity extends Activity {
             item(menu, "Find in folder…", true, () -> { showFiles(); workspace.focusSearch(); });
         }
         item(menu, "Save as…", true, () -> save(true, null));
+        if (previewing && html()) item(menu, "Reload HTML preview", true, this::reloadHtml);
         item(menu, "Undo", !undo.isEmpty(), () -> changeHistory(true));
         item(menu, "Redo", !redo.isEmpty(), () -> changeHistory(false));
         item(menu, "Appearance…", true, () -> theme.edit(this, this::paint));
@@ -748,7 +807,7 @@ public final class MainActivity extends Activity {
         file.close();
         file = opened;
         undo.clear(); redo.clear(); undoBytes = 0;
-        previewing = markdown() && (place != null ? place.preview() : offset < 0);
+        previewing = previewable() && select == 0 && (place != null ? place.preview() : offset < 0);
         long point = Math.max(0, offset);
         if (place != null && place.visit() != 0) navigation.activate(place.visit());
         else navigation.visit(file.uri, file.name, point, previewing);
@@ -759,7 +818,7 @@ public final class MainActivity extends Activity {
     private void save(boolean saveAs, Runnable after) {
         if (saveAs || file.uri == null) {
             afterCreate = after;
-            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType(html() ? "text/html" : "text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, file.uri == null ? "Untitled.txt" : file.name), CREATE);
         } else write(file.uri, after);
     }
@@ -770,6 +829,10 @@ public final class MainActivity extends Activity {
         boolean newTarget = !destination.equals(file.uri);
         runIO("Saving file…", () -> { file.save(this, destination); return true; }, ignored -> {
             if (newTarget) workspace.openedFile(destination, file.name);
+            if (newTarget && previewing) {
+                previewing = previewable();
+                showPage(position, 0);
+            }
             navigation.visit(destination, file.name, position, previewing);
             updateTabs();
             refresh();
@@ -823,6 +886,7 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_F -> { if (!event.isShiftPressed()) return super.onKeyShortcut(code, event); showFiles(); workspace.focusSearch(true); }
             case KeyEvent.KEYCODE_O -> { if (event.isShiftPressed()) pickFolder(); else pickFile(); }
             case KeyEvent.KEYCODE_S -> save(event.isShiftPressed(), null);
+            case KeyEvent.KEYCODE_R -> { if (!previewing || !html()) return super.onKeyShortcut(code, event); reloadHtml(); }
             case KeyEvent.KEYCODE_Z -> changeHistory(!event.isShiftPressed());
             case KeyEvent.KEYCODE_N -> leave(this::newFile);
             case KeyEvent.KEYCODE_A -> { if (previewing) return super.onKeyShortcut(code, event); editor.onTextContextMenuItem(android.R.id.selectAll); }
@@ -852,6 +916,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         workspace.close();
         removePreview();
+        removeHtmlPreview();
         EditorFile release = file;
         io.execute(() -> { release.close(); navigation.close(); });
         io.shutdown();
