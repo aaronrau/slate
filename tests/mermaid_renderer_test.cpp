@@ -1,6 +1,7 @@
 #include "mermaid_renderer.hpp"
 #include "theme.hpp"
 
+#include <gdk/gdk.h>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -39,10 +40,20 @@ double contrast(Color a, Color b) {
 
 void check_diagram(const slate::MermaidResult& result, const slate::Palette& palette) {
     check(result.status == slate::MermaidStatus::Ready && result.image, "diagram did not render");
-    auto* image = result.image.get();
-    const auto width = gdk_pixbuf_get_width(image);
-    const auto height = gdk_pixbuf_get_height(image);
+    const auto& drawing = *result.image;
+    const auto width = int(std::ceil(drawing.width));
+    const auto height = int(std::ceil(drawing.height));
     check(width > 100 && width <= 720 && height > 40 && height <= 540, "unexpected crop");
+    const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> target(
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height), &cairo_surface_destroy);
+    auto* cr = cairo_create(target.get());
+    const bool drawn = drawing.draw(cr);
+    cairo_destroy(cr);
+    check(drawn, "drawing vector artwork succeeded");
+    const std::unique_ptr<GdkPixbuf, decltype(&g_object_unref)> bitmap(
+        gdk_pixbuf_get_from_surface(target.get(), 0, 0, width, height), &g_object_unref);
+    check(bool(bitmap), "captured the rendered diagram");
+    auto* image = bitmap.get();
     const auto* pixels = gdk_pixbuf_read_pixels(image);
     const auto stride = gdk_pixbuf_get_rowstride(image);
     const auto channels = gdk_pixbuf_get_n_channels(image);
@@ -87,7 +98,7 @@ int main() {
             check_diagram(flow, palette);
             const auto seq = renderer.render(sequence, palette, running);
             check_diagram(seq, palette);
-            check(gdk_pixbuf_get_height(seq.image.get()) > gdk_pixbuf_get_height(flow.image.get()),
+            check(seq.image->height > flow.image->height,
                   "sequence diagram reused flowchart crop");
             check(renderer.render(flowchart, palette, running).image == flow.image, "cache missed identical palette");
             auto code_change = palette;

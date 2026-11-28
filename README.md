@@ -17,17 +17,17 @@ The Apple app opens 64 KiB pages. Android uses 32 KiB for source and 128 KiB for
 
 ## GTK desktop build
 
-The GTK edition on Linux and macOS requires GTK 3.24, Pango 1.50 or later, and SQLite 3. On Debian or Ubuntu, install the development tools and headers.
+The GTK edition on Linux and macOS requires GTK 3.24, Pango 1.50 or later, librsvg 2.52 or later, and SQLite 3. On Debian or Ubuntu, install the development tools and headers.
 
 ```sh
-sudo apt install build-essential cmake pkg-config libgtk-3-dev libsqlite3-dev
+sudo apt install build-essential cmake pkg-config libgtk-3-dev libsqlite3-dev libwebkit2gtk-4.1-dev librsvg2-dev
 ```
 
 On macOS, install the Xcode command-line tools and the GTK dependency through Homebrew. [Homebrew GTK 3 formula](https://formulae.brew.sh/formula/gtk%2B3)
 
 ```sh
 xcode-select --install  # if the command-line tools are missing
-brew install cmake pkgconf gtk+3
+brew install cmake pkgconf gtk+3 librsvg
 ```
 
 Build and run from this directory. The default build is optimized.
@@ -82,6 +82,8 @@ Ordinary documents render in full. Files over 1 MiB and unusually dense or long-
 
 Tables have aligned columns, grid lines, a shaded header, selectable text, and wrapping within cells. Wide tables scroll horizontally. Mermaid diagrams use a transparent canvas and follow the active palette. Use a fenced block labeled `mermaid` to embed a diagram.
 
+On GTK, diagrams start at 100% in a full-width viewport and stay sharp as you zoom. Use **−**, **+**, or **Ctrl+scroll** to zoom. Click and drag to move the diagram, or focus it and use the arrow keys. **Fit** scales the diagram to the viewport width, and the percentage button resets zoom and pan.
+
 ```mermaid
 flowchart LR
     A[Markdown source] --> B[Parse document]
@@ -89,7 +91,13 @@ flowchart LR
     B --> D[Render diagrams]
 ```
 
-To render diagrams, install [Merman CLI 0.11.0](https://github.com/Latias94/merman/releases/tag/v0.11.0) for Linux or macOS. Slate looks for `merman-cli` on your path. Set `SLATE_MERMAN` to use a particular executable. The native helper renders offline while the surrounding text is already available. It exits after each diagram, and Slate reuses rendered diagrams from a 4 MiB cache. If the renderer is unavailable or the Mermaid syntax is invalid, expand the diagram in Preview to read or copy its source.
+To render diagrams, install [Merman CLI 0.11.0](https://github.com/Latias94/merman/releases/tag/v0.11.0) for Linux or macOS. Slate looks for `merman-cli` on your path. Set `SLATE_MERMAN` to use a particular executable. The native helper renders SVG offline while the surrounding text is already available. It exits after each diagram, and Slate caches the resulting vector drawings by their source and SVG size. If the renderer is unavailable or the Mermaid syntax is invalid, expand the diagram in Preview to read or copy its source.
+
+## HTML on Linux
+
+Open an `.html` or `.htm` file to preview it. Use **Source** to edit and **Preview** to render your current edits. The preview supports local stylesheets, images, fonts, and links to other HTML files. It works offline with JavaScript and form submissions disabled. Files larger than 16 MiB can be edited in Source.
+
+Slate loads the system WebKitGTK library on demand when you first open an HTML preview. Saved files load asynchronously from disk. Switching between Source and Preview reuses the rendered page while the source is unchanged. Press **Ctrl+R** in Preview to reload the file and assets from disk. When you switch to a different file type, Slate drops the page and releases the HTML view after ten seconds away.
 
 ## Architecture and memory
 

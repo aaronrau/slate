@@ -78,6 +78,23 @@ std::vector<GtkWidget*> diagram_children(GtkTextView* view) {
     return children;
 }
 
+void wait_for_layout(GtkTextView* view);
+
+std::string pixels(GtkWidget* canvas) {
+    auto* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+        gtk_widget_get_allocated_width(canvas), gtk_widget_get_allocated_height(canvas));
+    auto* cr = cairo_create(surface);
+    gtk_widget_draw(canvas, cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(surface);
+    auto* digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, cairo_image_surface_get_data(surface),
+        cairo_image_surface_get_stride(surface) * cairo_image_surface_get_height(surface));
+    std::string result(digest);
+    g_free(digest);
+    cairo_surface_destroy(surface);
+    return result;
+}
+
 void mermaid_fences(MarkdownPreview& preview, GtkTextView* view) {
     Document doc;
     doc.replace(0, 0, "```mermaid\nflowchart LR\nSource --> Preview\n```\n\n"
@@ -102,12 +119,12 @@ void mermaid_fences(MarkdownPreview& preview, GtkTextView* view) {
         g_usleep(1000);
     }
     const bool available = slate::mermaid_renderer_available();
+    auto* canvas = available ? named(children[0], "markdown-mermaid-canvas") : nullptr;
     if (available) {
-        check(GTK_IS_IMAGE(children[0]) && g_str_equal(gtk_widget_get_name(children[0]), "markdown-mermaid-image"),
-              "valid Mermaid fence rendered a GTK image");
-        auto* pixbuf = gtk_image_get_pixbuf(GTK_IMAGE(children[0]));
-        check(pixbuf && gdk_pixbuf_get_width(pixbuf) > 100 && gdk_pixbuf_get_height(pixbuf) > 40,
-              "rendered diagram pixbuf");
+        check(GTK_IS_DRAWING_AREA(canvas), "valid Mermaid fence rendered a diagram viewport");
+        wait_for_layout(view);
+        check(gtk_widget_get_allocated_width(canvas) > 100 && gtk_widget_get_allocated_height(canvas) > 40,
+              "rendered diagram viewport size");
     } else {
         check(GTK_IS_EXPANDER(children[0]), "missing renderer offers diagram source");
     }
@@ -126,8 +143,7 @@ void mermaid_fences(MarkdownPreview& preview, GtkTextView* view) {
     auto first = find(view, "Ordinary"), last = first;
     gtk_text_iter_forward_word_end(&last);
     gtk_text_buffer_select_range(buffer, &first, &last);
-    auto* original = available ? gtk_image_get_pixbuf(GTK_IMAGE(children[0])) : nullptr;
-    if (original) g_object_ref(original);
+    const auto original = canvas ? pixels(canvas) : std::string{};
     auto light = slate::default_palette(false);
     light.code_text = "#4931a0";
     preview.set_palette(light);
@@ -138,19 +154,17 @@ void mermaid_fences(MarkdownPreview& preview, GtkTextView* view) {
     gdk_rgba_parse(&expected, light.code_text.c_str());
     check(foreground && gdk_rgba_equal(foreground, &expected), "custom code color applied to current document");
     gdk_rgba_free(foreground);
-    if (original) {
+    if (canvas) {
         const auto timeout = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
         for (;;) {
             auto widgets = diagram_children(view);
-            if (!widgets.empty() && GTK_IS_IMAGE(widgets[0])) {
-                auto* current = gtk_image_get_pixbuf(GTK_IMAGE(widgets[0]));
-                if (current && current != original && gdk_pixbuf_get_has_alpha(current)) break;
-            }
+            check(!widgets.empty() && named(widgets[0], "markdown-mermaid-canvas") == canvas,
+                  "theme switch keeps the diagram viewport");
+            if (pixels(canvas) != original) break;
             check(g_get_monotonic_time() < timeout, "theme switch did not refresh the diagram");
             g_main_context_iteration(nullptr, FALSE);
             g_usleep(1000);
         }
-        g_object_unref(original);
     }
     check(gtk_text_view_get_buffer(view) == buffer && gtk_text_buffer_get_selection_bounds(buffer, &first, &last),
           "changing appearance preserves the rendered text and selection");
@@ -197,8 +211,9 @@ void mermaid_resize(MarkdownPreview& preview, GtkTextView* view, GtkWindow* wind
             wait_for_layout(view);
             auto widgets = diagram_children(view);
             const int width = gtk_widget_get_allocated_width(GTK_WIDGET(view));
-            if (std::abs(width - requested) > 16 || widgets.size() != 2 ||
-                !GTK_IS_IMAGE(widgets[0]) || !GTK_IS_IMAGE(widgets[1])) {
+            auto* first = widgets.size() == 2 ? named(widgets[0], "markdown-mermaid-canvas") : nullptr;
+            auto* second = widgets.size() == 2 ? named(widgets[1], "markdown-mermaid-canvas") : nullptr;
+            if (std::abs(width - requested) > 16 || !first || !second) {
                 check(g_get_monotonic_time() < deadline, "diagram viewport did not settle");
                 continue;
             }
@@ -206,16 +221,57 @@ void mermaid_resize(MarkdownPreview& preview, GtkTextView* view, GtkWindow* wind
             gtk_widget_get_allocation(gtk_widget_get_parent(widgets[0]), &a);
             gtk_widget_get_allocation(gtk_widget_get_parent(widgets[1]), &b);
             const auto right = width - gtk_text_view_get_right_margin(view);
-            if (a.x + a.width <= right && b.x + b.width <= right && a.y + a.height <= b.y &&
-                a.width > 100 && b.height > 100 && (!expected_width || a.width == expected_width)) return a;
+            GtkAllocation canvas{}, sequence{};
+            gtk_widget_get_allocation(first, &canvas);
+            gtk_widget_get_allocation(second, &sequence);
+            if (a.x + canvas.width == right && b.x + sequence.width == right && a.y + a.height <= b.y &&
+                canvas.width > 100 && b.height > 100 && (!expected_width || canvas.width == expected_width))
+                return canvas;
             check(g_get_monotonic_time() < deadline, "diagram clipped or overlapping its neighbor");
         }
     };
     const auto wide = allocation(760);
     const auto narrow = allocation(360);
-    check(narrow.width < wide.width && std::abs(narrow.height * wide.width - wide.height * narrow.width) <= wide.width,
-          "diagram did not scale proportionally");
-    check(allocation(760, wide.width).height == wide.height, "diagram did not return to full size");
+    check(narrow.width < wide.width && narrow.height == wide.height, "viewport width follows the window at native zoom");
+    check(allocation(760, wide.width).height == wide.height, "diagram did not return to full width");
+
+    const auto widgets = diagram_children(view);
+    auto* sequence = named(widgets[1], "markdown-mermaid-canvas");
+    auto click = [&](const char* name) {
+        auto* button = named(widgets[1], name);
+        check(GTK_IS_BUTTON(button), name);
+        gtk_button_clicked(GTK_BUTTON(button));
+        wait_for_layout(view);
+    };
+    auto label = [&](GtkWidget* diagram) {
+        return std::string(gtk_button_get_label(GTK_BUTTON(named(diagram, "markdown-mermaid-reset"))));
+    };
+    const auto at_native = pixels(sequence);
+    const auto canvas_width = gtk_widget_get_allocated_width(sequence);
+    const auto canvas_height = gtk_widget_get_allocated_height(sequence);
+    check(label(widgets[0]) == "100%" && label(widgets[1]) == "100%", "diagrams open at native zoom");
+    click("markdown-mermaid-zoom-in");
+    check(label(widgets[1]) == "125%" && label(widgets[0]) == "100%", "zoom changes only the selected diagram");
+    check(gtk_widget_get_allocated_width(sequence) == canvas_width &&
+          gtk_widget_get_allocated_height(sequence) == canvas_height, "zoom keeps the diagram viewport size");
+    const auto zoomed = pixels(sequence);
+    check(zoomed != at_native, "zoom changes the diagram drawing");
+    GdkEventKey arrow{};
+    arrow.type = GDK_KEY_PRESS;
+    arrow.keyval = GDK_KEY_Right;
+    arrow.window = gtk_widget_get_window(sequence);
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(sequence, "key-press-event", &arrow, &handled);
+    check(handled && pixels(sequence) != zoomed, "arrow key pans the diagram");
+    click("markdown-mermaid-reset");
+    check(label(widgets[1]) == "100%" && pixels(sequence) == at_native, "zoom reset restores native scale and position");
+    arrow.keyval = GDK_KEY_Up;
+    handled = FALSE;
+    g_signal_emit_by_name(sequence, "key-press-event", &arrow, &handled);
+    check(handled && pixels(sequence) != at_native, "diagram moves down even from its initial position");
+    click("markdown-mermaid-fit");
+    check(std::stoi(label(widgets[1])) > 100 && gtk_widget_get_allocated_width(sequence) == canvas_width,
+          "Fit scales a small diagram to the full-width viewport on request");
 }
 
 void follow(GtkTextView* view, const char* text) {
