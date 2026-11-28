@@ -31,6 +31,8 @@ public:
 
     // Independent model sharing immutable text. A worker can save its own snapshot.
     Document snapshot() const;
+    // Constant-time identity check on the piece tree and its backing file.
+    bool shares_content(const Document& snapshot) const;
     void save(const std::filesystem::path& path);
 
 private:

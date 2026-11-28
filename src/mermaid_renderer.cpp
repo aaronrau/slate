@@ -4,6 +4,7 @@
 #include <gio/gio.h>
 #include <gio/gunixinputstream.h>
 #include <glib.h>
+#include <librsvg/rsvg.h>
 
 #if SLATE_HAVE_FONTCONFIG
 #include <fontconfig/fontconfig.h>
@@ -13,7 +14,6 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <filesystem>
 #include <fcntl.h>
 #include <initializer_list>
@@ -33,8 +33,7 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 constexpr std::size_t max_output = 2 * 1024 * 1024;
 constexpr std::size_t cache_bytes = 4 * 1024 * 1024;
-constexpr int max_width = 720;
-constexpr int max_height = 540;
+constexpr double max_dimension = 32768;
 
 template<class T> using GObjectPtr = std::unique_ptr<T, decltype(&g_object_unref)>;
 using GString = std::unique_ptr<char, decltype(&g_free)>;
@@ -117,7 +116,7 @@ int source_socket(std::string_view source) {
 }
 
 struct Output {
-    std::vector<guint8> png;
+    std::vector<guint8> svg;
     MermaidStatus status = MermaidStatus::Unavailable;
 };
 
@@ -190,11 +189,9 @@ Output run_renderer(const std::string& executable, std::string_view source,
         &g_object_unref);
     g_subprocess_launcher_take_stdin_fd(launcher.get(), input_fd);
     std::vector<const char*> args{
-        executable.c_str(), "render", "-", "-f", "png", "-o", "-", "-q", "-b", "transparent", "-c", config,
+        executable.c_str(), "render", "-", "-f", "svg", "--svg-pipeline", "resvg-safe",
+        "-o", "-", "-q", "-b", "transparent", "-c", config,
         "--font-system", fonts ? "off" : "platform",
-        "--raster-fit-width", "720", "--raster-fit-height", "540",
-        "--raster-max-width", "720", "--raster-max-height", "540",
-        "--embedded-image-max-total-pixels", "1048576",
         "--resource-profile", "constrained", "--operation-timeout-ms", "1500"
     };
     if (fonts) for (const auto& font : *fonts) {
@@ -229,30 +226,39 @@ Output run_renderer(const std::string& executable, std::string_view source,
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) return {};
         if (!count) {
-            output.status = output.png.empty() ? MermaidStatus::Invalid : MermaidStatus::Ready;
+            output.status = output.svg.empty() ? MermaidStatus::Invalid : MermaidStatus::Ready;
             return output;
         }
-        if (output.png.size() + count > max_output) return {{}, MermaidStatus::Invalid};
-        output.png.insert(output.png.end(), buffer.data(), buffer.data() + count);
+        if (output.svg.size() + count > max_output) return {{}, MermaidStatus::Invalid};
+        output.svg.insert(output.svg.end(), buffer.data(), buffer.data() + count);
     }
     return {{}, MermaidStatus::Invalid};
 }
 
-MermaidImage decode_png(const std::vector<guint8>& bytes) {
-    if (bytes.size() < 24 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0 ||
-        std::memcmp(bytes.data() + 12, "IHDR", 4) != 0) return {};
-    const auto be32 = [&](std::size_t i) {
-        return (unsigned(bytes[i]) << 24) | (unsigned(bytes[i + 1]) << 16) |
-               (unsigned(bytes[i + 2]) << 8) | bytes[i + 3];
-    };
-    const auto width = be32(16), height = be32(20);
-    if (!width || !height || width > max_width || height > max_height) return {};
-    const GObjectPtr<GInputStream> stream(g_memory_input_stream_new_from_data(bytes.data(), bytes.size(), nullptr),
-                                           &g_object_unref);
-    auto* pixbuf = gdk_pixbuf_new_from_stream(stream.get(), nullptr, nullptr);
-    return MermaidImage(pixbuf, [](GdkPixbuf* image) { if (image) g_object_unref(image); });
+MermaidImage load_svg(const std::vector<guint8>& bytes) {
+    // With no base URI, librsvg cannot resolve external files or network resources.
+    std::shared_ptr<RsvgHandle> svg(rsvg_handle_new_from_data(bytes.data(), bytes.size(), nullptr),
+                                    [](RsvgHandle* handle) { if (handle) g_object_unref(handle); });
+    if (!svg) return {};
+    rsvg_handle_set_dpi(svg.get(), 96);
+    double width, height;
+    if (!rsvg_handle_get_intrinsic_size_in_pixels(svg.get(), &width, &height)) {
+        gboolean has_view_box;
+        RsvgRectangle view_box;
+        rsvg_handle_get_intrinsic_dimensions(svg.get(), nullptr, nullptr, nullptr, nullptr, &has_view_box, &view_box);
+        if (!has_view_box) return {};
+        width = view_box.width;
+        height = view_box.height;
+    }
+    if (!(width >= 1 && height >= 1 && width <= max_dimension && height <= max_dimension)) return {};
+    return std::make_shared<MermaidDrawing>(width, height, std::move(svg));
 }
 } // namespace
+
+bool MermaidDrawing::draw(cairo_t* cr) const {
+    const RsvgRectangle viewport{0, 0, width, height};
+    return rsvg_handle_render_document(svg.get(), cr, &viewport, nullptr);
+}
 
 bool mermaid_renderer_available() { return !renderer_path().empty(); }
 
@@ -289,11 +295,10 @@ MermaidResult MermaidRenderer::render(std::string_view source, const Palette& pa
     auto output = run_renderer(state.executable, source, state.config.path.get(), fonts, cancelled);
     MermaidResult result{{}, output.status};
     if (output.status == MermaidStatus::Ready) {
-        result.image = decode_png(output.png);
+        result.image = load_svg(output.svg);
         if (!result.image) return {{}, MermaidStatus::Invalid};
     } else if (output.status != MermaidStatus::Invalid) return result;
-    auto size = source.size();
-    if (result.image) size += gdk_pixbuf_get_byte_length(result.image.get());
+    const auto size = source.size() + output.svg.size();
     while (state.total + size > cache_bytes || state.cache.size() >= 24) {
         state.total -= state.cache.back().bytes;
         state.cache.pop_back();

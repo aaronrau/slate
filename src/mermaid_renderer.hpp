@@ -1,16 +1,24 @@
 #pragma once
 
-#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <cairo.h>
 #include <functional>
 #include <memory>
 #include <string_view>
+
+struct _RsvgHandle;
 
 namespace slate {
 
 struct Palette;
 inline constexpr std::size_t max_mermaid_source = 16 * 1024;
 bool mermaid_renderer_available();
-using MermaidImage = std::shared_ptr<GdkPixbuf>;
+struct MermaidDrawing {
+    double width, height;
+    std::shared_ptr<_RsvgHandle> svg;
+
+    bool draw(cairo_t* cr) const;
+};
+using MermaidImage = std::shared_ptr<const MermaidDrawing>;
 enum class MermaidStatus { Ready, Invalid, Unavailable, Cancelled };
 struct MermaidResult {
     MermaidImage image;

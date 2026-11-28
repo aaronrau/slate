@@ -1,6 +1,7 @@
 #include "markdown_preview.hpp"
 #include "markdown_model.hpp"
 #include "mermaid_renderer.hpp"
+#include "mermaid_view.hpp"
 #include "theme.hpp"
 
 #include <pango/pangocairo.h>
@@ -1167,24 +1168,11 @@ struct MarkdownPreview::Impl {
         }});
     }
 
-    int diagram_width(const DiagramAnchor& anchor, GdkPixbuf* original) const {
+    int diagram_width(const DiagramAnchor& anchor) const {
         auto* text = GTK_TEXT_VIEW(view);
         const auto width = gtk_widget_get_allocated_width(view);
         const int margins = gtk_text_view_get_left_margin(text) + gtk_text_view_get_right_margin(text);
-        const int available = width > 1 ? width - margins - 18 * int(anchor.depth) : 720;
-        return std::min(gdk_pixbuf_get_width(original), std::max(1, available));
-    }
-
-    void fit_diagram(GtkImage* image, GdkPixbuf* original, int width) {
-        if (width == gdk_pixbuf_get_width(original)) {
-            gtk_image_set_from_pixbuf(image, original);
-            return;
-        }
-        int height = std::max(1, (gdk_pixbuf_get_height(original) * width + gdk_pixbuf_get_width(original) / 2) /
-                                 gdk_pixbuf_get_width(original));
-        auto* scaled = gdk_pixbuf_scale_simple(original, width, height, GDK_INTERP_BILINEAR);
-        gtk_image_set_from_pixbuf(image, scaled);
-        g_object_unref(scaled);
+        return width > 1 ? std::max(1, width - margins - 18 * int(anchor.depth)) : 720;
     }
 
     void relayout_diagram(const DiagramAnchor& anchor) {
@@ -1205,15 +1193,11 @@ struct MarkdownPreview::Impl {
         diagram_resize = g_idle_add_full(G_PRIORITY_HIGH_IDLE, +[](gpointer data) -> gboolean {
             auto* self = static_cast<Impl*>(data);
             self->diagram_resize = 0;
-            for (unsigned i = 0; i < self->diagram_widgets.size(); ++i) {
-                const auto& result = self->diagram_results[i];
-                if (!result || !result->image) continue;
-                for (const auto& anchor : self->diagram_widgets[i]) {
-                    auto* image = GTK_IMAGE(gtk_bin_get_child(GTK_BIN(anchor.box)));
-                    const auto target = self->diagram_width(anchor, result->image.get());
-                    if (gdk_pixbuf_get_width(gtk_image_get_pixbuf(image)) == target) continue;
-                    self->fit_diagram(image, result->image.get(), target);
-                    self->relayout_diagram(anchor);
+            for (const auto& widgets : self->diagram_widgets) {
+                for (const auto& anchor : widgets) {
+                    auto* child = gtk_bin_get_child(GTK_BIN(anchor.box));
+                    if (mermaid_view_is(child) && mermaid_view_resize(child, self->diagram_width(anchor)))
+                        self->relayout_diagram(anchor);
                 }
             }
             return G_SOURCE_REMOVE;
@@ -1223,19 +1207,16 @@ struct MarkdownPreview::Impl {
     void present_diagram(unsigned index, const DiagramAnchor& anchor) {
         auto* child = gtk_bin_get_child(GTK_BIN(anchor.box));
         const auto& result = diagram_results[index];
-        if (GTK_IS_IMAGE(child) && result && result->image) {
-            fit_diagram(GTK_IMAGE(child), result->image.get(), diagram_width(anchor, result->image.get()));
-            relayout_diagram(anchor);
+        if (mermaid_view_is(child) && result && result->image) {
+            if (mermaid_view_set_image(child, result->image, diagram_width(anchor)))
+                relayout_diagram(anchor);
             return;
         }
         if (child) gtk_widget_destroy(child);
         if (!result) {
             child = gtk_label_new("Rendering Mermaid diagram…");
         } else if (result->image) {
-            child = gtk_image_new();
-            fit_diagram(GTK_IMAGE(child), result->image.get(), diagram_width(anchor, result->image.get()));
-            gtk_widget_set_name(child, "markdown-mermaid-image");
-            atk_object_set_name(gtk_widget_get_accessible(child), "Mermaid diagram");
+            child = mermaid_view_new(result->image, diagram_width(anchor));
         } else {
             child = gtk_expander_new(result->status == MermaidStatus::Invalid
                 ? "Could not render Mermaid diagram" : "Mermaid renderer unavailable");
@@ -1246,10 +1227,9 @@ struct MarkdownPreview::Impl {
             gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
             gtk_label_set_max_width_chars(GTK_LABEL(label), 65);
             gtk_container_add(GTK_CONTAINER(child), label);
-            gtk_widget_show(label);
         }
         gtk_container_add(GTK_CONTAINER(anchor.box), child);
-        gtk_widget_show(child);
+        gtk_widget_show_all(child);
         relayout_diagram(anchor);
     }
 

@@ -432,6 +432,10 @@ bool Document::dirty() const { return state_->dirty; }
 
 Document Document::snapshot() const { return Document(std::make_unique<State>(*state_)); }
 
+bool Document::shares_content(const Document& snapshot) const {
+    return state_->root == snapshot.state_->root && state_->file == snapshot.state_->file;
+}
+
 std::string Document::read(Offset offset, std::size_t count) const {
     if (offset >= size() || !count) return {};
     count = static_cast<std::size_t>(std::min<Offset>(count, size() - offset));

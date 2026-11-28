@@ -2,10 +2,10 @@
 Type=Application
 Name=Slate
 GenericName=Text Editor
-Comment=Edit large files and read Markdown
+Comment=Edit large files and preview Markdown and HTML
 Exec=slate %f
 Icon=slate-editor
 StartupWMClass=Slate
 Terminal=false
 Categories=Utility;TextEditor;
-MimeType=text/plain;text/markdown;
+MimeType=text/plain;text/markdown;text/html;
