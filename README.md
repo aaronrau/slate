@@ -15,6 +15,8 @@ Use **New File** in the sidebar to create a named file in a writable folder. On 
 
 The Apple app opens 64 KiB pages. Android uses 32 KiB for source and 128 KiB for preview. Both load the offline Markdown preview on demand and preserve the rest of the file when editing a page. Formatting constructs that cross a page boundary can render independently on each side. Document providers can require a local copy when a file cannot be read at arbitrary offsets.
 
+On Android, open an `.html` or `.htm` file and tap **Source** or **Preview** to switch views. HTML Preview renders saved and unsaved content up to 16 MiB offline. For linked stylesheets, images and fonts on device storage, grant access to the containing folder through **Open folder** in Android’s file picker. Mermaid diagrams start at 100% and support touch drag, pinch, zoom buttons and **Fit**.
+
 ## GTK desktop build
 
 The GTK edition on Linux and macOS requires GTK 3.24, Pango 1.50 or later, librsvg 2.52 or later, and SQLite 3. On Debian or Ubuntu, install the development tools and headers.

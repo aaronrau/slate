@@ -59,9 +59,9 @@
   const MIN_ZOOM = 0.25, MAX_ZOOM = 4, STEP = 1.25;
   const zooms = new WeakMap();
   const clampZoom = scale => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, scale));
-  let drag = null, gesture = null, frame = 0, queued = null;
+  let drag = null, gesture = null, directDrag = null, frame = 0, queued = null;
 
-  function zoomable(box) {
+  function zoomable(box, directPan) {
     const image = box.querySelector("svg");
     const size = image?.viewBox?.baseVal;
     if (!size || !(size.width > 0 && size.height > 0)) return;
@@ -87,8 +87,14 @@
       tools.append(button);
     }
     box.replaceChildren(view, tools);
-    const state = {image, width: size.width, height: size.height, scale: 1, label: tools.lastChild};
+    const state = {image, width: size.width, height: size.height, scale: 1, label: tools.lastChild, directPan, x: 0, y: 0};
     zooms.set(view, state);
+    if (directPan) {
+      view.classList.add("direct-pan");
+      view.style.height = `min(${Math.max(120, size.height)}px, 55vh)`;
+      setZoom(view, 1);
+      return;
+    }
     // Natural size when it fits; otherwise fit to width, but never so small that
     // labels drop under 10px. Then the user pans.
     const room = view.clientWidth;
@@ -111,14 +117,28 @@
     state.scale = scale;
     if (anchored && before.width > 0 && before.height > 0) {
       const after = image.getBoundingClientRect();
-      view.scrollLeft += after.left + (x - before.left) / before.width * after.width - x;
-      view.scrollTop += after.top + (y - before.top) / before.height * after.height - y;
+      const dx = after.left + (x - before.left) / before.width * after.width - x;
+      const dy = after.top + (y - before.top) / before.height * after.height - y;
+      if (state.directPan) panViewport(view, state.x - dx, state.y - dy);
+      else { view.scrollLeft += dx; view.scrollTop += dy; }
     }
+    if (state.directPan && !anchored) panViewport(view, state.x, state.y);
     view.dataset.scale = String(scale);
     state.label.textContent = Math.round(scale * 100) + "%";
     view.classList.toggle("pannable", pannable(view));
   }
   const pannable = view => view.scrollWidth > view.clientWidth + 1 || view.scrollHeight > view.clientHeight + 1;
+
+  function panViewport(view, x, y) {
+    const state = zooms.get(view);
+    const offset = (position, content, room) => {
+      const visible = Math.min(48, content / 2, room / 2);
+      return Math.max(visible - content, Math.min(room - visible, position));
+    };
+    state.x = offset(x, state.width * state.scale, view.clientWidth);
+    state.y = offset(y, state.height * state.scale, view.clientHeight);
+    state.image.style.transform = `translate(${state.x}px, ${state.y}px)`;
+  }
 
   // Coalesce pinch and wheel input to one resize per frame, only while it arrives.
   function queueZoom(view, scale, x, y) {
@@ -146,6 +166,17 @@
       scale = view.clientWidth > 0 ? view.clientWidth / state.width : state.scale;
     }
     const rect = view.getBoundingClientRect();
+    if (state.directPan) {
+      if (action === "fit" || action === "reset") {
+        setZoom(view, scale);
+        panViewport(view, 0, 0);
+      } else {
+        const visibleCenter = (offset, content, room) => (Math.max(0, offset) + Math.min(room, offset + content)) / 2;
+        setZoom(view, scale, rect.left + visibleCenter(state.x, state.width * state.scale, rect.width),
+          rect.top + visibleCenter(state.y, state.height * state.scale, rect.height));
+      }
+      return;
+    }
     setZoom(view, scale, rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
@@ -176,11 +207,26 @@
   }, {passive: false});
   output.addEventListener("gestureend", () => { gesture = null; });
 
-  // Drag to pan with a mouse or pen; touch keeps native scrolling.
+  function pointerCenter(points) {
+    const [a, b] = points.values();
+    return b ? {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y)} : a;
+  }
+
+  // Android captures touch and mouse in the diagram. Other previews retain native touch scrolling.
   output.addEventListener("pointerdown", event => {
-    if (event.pointerType === "touch" || event.button !== 0) return;
+    if (event.button !== 0) return;
     const view = viewAt(event.target);
     if (!view || !zooms.has(view)) return;
+    if (zooms.get(view).directPan) {
+      if (directDrag && (directDrag.view !== view || directDrag.points.size >= 2)) return;
+      if (!directDrag) directDrag = {view, points: new Map()};
+      directDrag.points.set(event.pointerId, {x: event.clientX, y: event.clientY});
+      view.setPointerCapture(event.pointerId);
+      view.classList.add("dragging");
+      event.preventDefault();
+      return;
+    }
+    if (event.pointerType === "touch") return;
     const canPan = pannable(view);
     view.classList.toggle("pannable", canPan);
     if (!canPan) return;
@@ -190,11 +236,28 @@
     event.preventDefault();
   });
   output.addEventListener("pointermove", event => {
+    if (directDrag?.points.has(event.pointerId)) {
+      const {view, points} = directDrag;
+      const state = zooms.get(view), before = pointerCenter(points);
+      points.set(event.pointerId, {x: event.clientX, y: event.clientY});
+      const after = pointerCenter(points);
+      if (before.distance > 0 && after.distance > 0)
+        setZoom(view, state.scale * after.distance / before.distance, before.x, before.y);
+      panViewport(view, state.x + after.x - before.x, state.y + after.y - before.y);
+      return;
+    }
     if (drag?.id !== event.pointerId) return;
     drag.view.scrollLeft = drag.left - (event.clientX - drag.x);
     drag.view.scrollTop = drag.top - (event.clientY - drag.y);
   });
   const endDrag = event => {
+    if (directDrag?.points.delete(event.pointerId)) {
+      if (!directDrag.points.size) {
+        directDrag.view.classList.remove("dragging");
+        directDrag = null;
+      }
+      return;
+    }
     if (drag?.id !== event.pointerId) return;
     drag.view.classList.remove("dragging");
     drag = null;
@@ -207,7 +270,7 @@
     setZoom(view, 1, event.clientX, event.clientY);
   });
 
-  async function diagrams(boxes, theme, version) {
+  async function diagrams(boxes, theme, version, directPan) {
     if (version !== revision) return;
     const api = await loadDiagrams();
     if (version !== revision) return;
@@ -238,7 +301,7 @@
         const {svg} = await api.render("slate-diagram-" + version + "-" + i, lenientSequence(source));
         if (version !== revision) continue;
         box.innerHTML = svg;
-        zoomable(box);
+        zoomable(box, directPan);
       } catch (error) {
         const reason = error && error.message ? String(error.message).split("\n")[0].slice(0, 160) : "";
         if (version === revision) fallback(box, source, "Could not render diagram" + (reason ? ": " + reason : ""));
@@ -274,7 +337,7 @@
     }
   }
 
-  function render(markdown, colors = {}) {
+  function render(markdown, colors = {}, directPan = false) {
     const version = ++revision;
     const dark = colors.dark !== false;
     const theme = dark
@@ -291,7 +354,7 @@
       style.setProperty("--" + key, theme[key]);
     }
     theme.dark = dark;
-    drag = gesture = queued = null;
+    drag = gesture = directDrag = queued = null;
     output.innerHTML = md.render(markdown);
     for (const table of output.querySelectorAll("table")) breakLongTokens(table);
     const anchors = new Map();
@@ -313,7 +376,7 @@
     }
     const boxes = Array.from(output.querySelectorAll(".diagram"));
     if (!boxes.length) return Promise.resolve();
-    work = work.then(() => diagrams(boxes, theme, version)).catch(() => {
+    work = work.then(() => diagrams(boxes, theme, version, directPan)).catch(() => {
       if (version === revision) for (const box of boxes) fallback(box, box.textContent, "Diagram renderer unavailable");
     });
     return work;
