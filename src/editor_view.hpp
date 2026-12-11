@@ -23,7 +23,7 @@ public:
     GtkWidget* widget() const;
     void set_palette(const Palette& palette);
     void focus();
-    void reset();
+    void reset(bool layout = true);
     void jump(std::uint64_t byte_offset, std::size_t select_bytes = 0);
     std::uint64_t cursor() const;
     std::uint64_t selection_size() const;

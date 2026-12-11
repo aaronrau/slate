@@ -19,17 +19,17 @@ On Android, open an `.html` or `.htm` file and tap **Source** or **Preview** to 
 
 ## GTK desktop build
 
-The GTK edition on Linux and macOS requires GTK 3.24, Pango 1.50 or later, librsvg 2.52 or later, and SQLite 3. On Debian or Ubuntu, install the development tools and headers.
+The GTK edition on Linux and macOS requires GTK 3.24, Pango 1.50 or later, librsvg 2.52 or later, libjpeg, libpng, and SQLite 3. On Debian or Ubuntu, install the development tools and headers.
 
 ```sh
-sudo apt install build-essential cmake pkg-config libgtk-3-dev libsqlite3-dev libwebkit2gtk-4.1-dev librsvg2-dev
+sudo apt install build-essential cmake pkg-config libgtk-3-dev libsqlite3-dev libwebkit2gtk-4.1-dev librsvg2-dev libjpeg-dev libpng-dev
 ```
 
 On macOS, install the Xcode command-line tools and the GTK dependency through Homebrew. [Homebrew GTK 3 formula](https://formulae.brew.sh/formula/gtk%2B3)
 
 ```sh
 xcode-select --install  # if the command-line tools are missing
-brew install cmake pkgconf gtk+3 librsvg
+brew install cmake pkgconf gtk+3 librsvg jpeg-turbo libpng
 ```
 
 Build and run from this directory. The default build is optimized.
@@ -62,7 +62,7 @@ sh packaging/install-mermaid.sh
 | Select / extend selection / select a word | Drag / Shift+click / double-click |
 | Copy / cut / paste / select all | Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
-| Toggle Markdown Source / Preview | Ctrl+Shift+M |
+| Toggle Source / Preview | Ctrl+Shift+M |
 | Jump to the start / end of the document | Ctrl+Home / Ctrl+End |
 | Close the window | Ctrl+W |
 
@@ -101,6 +101,14 @@ Open an `.html` or `.htm` file to preview it. Use **Source** to edit and **Previ
 
 Slate loads the system WebKitGTK library on demand when you first open an HTML preview. Saved files load asynchronously from disk. Switching between Source and Preview reuses the rendered page while the source is unchanged. Press **Ctrl+R** in Preview to reload the file and assets from disk. When you switch to a different file type, Slate drops the page and releases the HTML view after ten seconds away.
 
+## CSV tables and images
+
+Open a `.csv` file to view it as a native table with pinned column headers, a row-number gutter, alternating row shading, numeric column right-alignment, resizable columns (double-click a header divider to auto-fit), hover tooltips for truncated cells, and cell or rectangular-range copy (`Ctrl+C` copies plain text for a single cell or TSV for a range). Use **Source** or **Ctrl+Shift+M** to edit raw CSV text and switch back to **Preview** to inspect unsaved edits.
+
+Files up to 128 MiB are indexed asynchronously in a cancellable background worker using SIMD (AVX-512BW / AVX2 + PCLMULQDQ on x86-64, with SSE2 and scalar fallbacks) and a sparse checkpoint table capped at 256 KiB. Larger multi-gigabyte CSVs stay O(1) to open and scroll using byte-offset virtualization, showing hexadecimal byte addresses in the gutter beyond the indexed prefix.
+
+Open a `.jpg`, `.jpeg`, or `.png` file to preview it directly without loading binary bytes into the source editor. Small images open at 100%; larger images fit to the viewport. Use **−**, **+**, **Ctrl+scroll**, or **+/−** to zoom (up to 1600% with crisp nearest-neighbor pixels above 200%), **Fit** (**F**) to fit the window, **100%** (**0**) for actual size, and drag, scroll, or arrow keys to pan. JPEG previews respect EXIF orientation (1–8), and PNGs with transparency draw a theme-aware checkerboard behind the image bounds.
+
 ## Architecture and memory
 
 | Component | Design |
@@ -109,6 +117,8 @@ Slate loads the system WebKitGTK library on demand when you first open an HTML p
 | Disk reads | Positional reads with a lazy eight-slot, 64 KiB page cache for small requests. Large reads go directly to the caller's buffer. Opening a document needs metadata and one tree leaf. |
 | Viewport | Cairo draws the selection, caret, gutter, and visible Pango layouts. The scrollbar uses byte offsets. Distant seeks show hexadecimal byte addresses in the gutter until a line number is known. The viewport splits very long physical lines into bounded display segments. |
 | Markdown preview | A cancellable worker reads a shared document snapshot, parses Markdown, prepares style runs, and decodes bounded local images. GTK displays native selectable text using a fixed set of reusable tags. Plain-text editing initializes no preview widgets. Mermaid blocks launch a short-lived native renderer only on a cache miss. |
+| CSV preview | Virtualized Cairo canvas drawing only visible rows and binary-searched visible columns directly onto the window surface. A reusable flat row arena parses visible rows without steady-state allocations; pure ASCII cells render via a single batched `cairo_show_glyphs` call with Pango fallback for UTF-8 and RTL text. A cancellable SIMD indexer maintains at most 16,384 sparse checkpoints (256 KiB cap) and seamlessly transitions to byte-offset scrolling on multi-gigabyte files. |
+| Image preview | Streaming 64 KiB `Document` readers feed `libjpeg` (`JCS_EXT_BGRX` + aspect-fitted `M/8` DCT scaling) and `libpng` (1-scanline streaming with fused AVX2/SSE2 premultiplication and SSE2 area-averaging box downsampling) directly into `mmap`-backed Cairo surfaces without `GdkPixbuf` copies. Oversized images decode a viewport-sized overview first and refine zoomed regions on demand via `jpeg_skip_scanlines`/`jpeg_crop_scanline` or streaming PNG ROI reads. Switching away releases all surfaces immediately via `munmap`. |
 | Directory browser | The GTK browser reads expanded folders in pages of 128 entries, sorts each page, and releases the rows on collapse. Android and Apple editions also keep an on-disk directory index for repeat visits. |
 | Search | A cancellable worker uses native directory entries, checks metadata when the filesystem omits the entry type, skips symlinks, and returns up to 200 results. It opens content candidates relative to their directory descriptor. Filename matching uses ASCII case folding on relative paths. Content matching scans 256 KiB blocks with overlap for boundary matches. It uses native `memmem` on Linux and Android. On Apple platforms, where `memmem` is about ten times slower, a NEON or SSE2 scan compares the query's first and last bytes 16 positions at a time and falls back to `memmem` for repetitive text. Supported filesystems let the scanner skip sparse holes for text queries. |
 | Save | A worker takes a shared snapshot, streams the edited bytes to a sibling temporary file, flushes it, checks for external changes, and renames it over the destination. Edits pause until the save completes. Existing targets retain their ordinary permission bits. New files start private (0600). |
@@ -168,11 +178,17 @@ Releasing a displayed page took under 1 ms on these fixtures. None contained Mer
 
 For source editing, a warm one-row scroll beyond offset 5 GiB with 768-byte rows took 0.42 ms to lay out and paint (0.45 ms at p95). Reusing already-shaped rows reduced this from 2.20 ms. A second ASCII shaping experiment gained under 2% in painted frames and was dropped. Filename search across a nested 50,000-file fixture fell from 55.4 to 5.7 ms after eliminating per-file metadata calls on ext4. A subsequent substring-matching experiment yielded little further improvement.
 
+For CSV previews, SIMD record indexing scans dense 16–128 MiB CSVs at 8–12 GB/s (within ~20% of kernel `pread` speed; 6–7.6 GB/s on heavy RFC 4180 quoted multiline files) and parses a 30-row viewport in 1.4–2.4 µs. Batched ASCII Cairo glyph drawing cuts 1-row scroll frames from 2.14 ms (Pango fallback) to 0.24–0.46 ms while keeping full-app RSS on a 60,000-row CSV at 49.3 MiB (only +2.1 MiB over plain text). An offscreen software scroll-blit surface reduced offscreen paint time to 0.10 ms but added 6.3 MiB of X11 SHM and buffer RSS and was dropped in favor of direct batched glyph draws.
+
+For JPEG and PNG previews, direct streaming decode into `mmap`-backed Cairo surfaces is 1.2–2.8× faster than `gdk-pixbuf` while cutting peak memory by 3–35× (e.g., +5.5 MiB peak HWM vs +190.3 MiB for a 48 MP RGBA PNG, with only 1.2–1.4% CPU overhead above raw `libpng` inflate+unfilter). Zooming to 100% on a 75 MP JPEG decodes the visible 1280×800 region in ~37 ms (+5.2 MiB HWM) and paints at 65 µs/frame.
+
 ```sh
-cmake --build build --target slate_preview_bench slate_markdown_bench slate_scroll_bench
+cmake --build build --target slate_preview_bench slate_markdown_bench slate_scroll_bench slate_csv_bench slate_image_bench
 ./build/slate_markdown_bench
 xvfb-run -a ./build/slate_scroll_bench
 xvfb-run -a ./build/slate_preview_bench guide 7
+xvfb-run -a ./build/slate_csv_bench
+xvfb-run -a ./build/slate_image_bench
 ```
 
 The preview benchmark also accepts `manual`, `dense`, `line`, and `sparse`. On a graphical macOS session, run the GTK benchmarks directly.

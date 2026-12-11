@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(slate VERSION 1.2.2 LANGUAGES C CXX)
+project(slate VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,8 @@ pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0>=3.24 pango>=1.50)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0>=2.66)
 pkg_check_modules(GIO_UNIX REQUIRED IMPORTED_TARGET gio-unix-2.0>=2.66)
 pkg_check_modules(RSVG REQUIRED IMPORTED_TARGET librsvg-2.0>=2.52)
+pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
+pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 pkg_check_modules(FONTCONFIG QUIET IMPORTED_TARGET fontconfig>=2.13)
 
 add_library(md4c STATIC third_party/md4c/md4c.c third_party/md4c/entity.c)
@@ -30,10 +32,14 @@ target_include_directories(slate_core PUBLIC src)
 target_compile_definitions(slate_core PUBLIC _FILE_OFFSET_BITS=64)
 target_link_libraries(slate_core PUBLIC Threads::Threads)
 
+add_library(slate_csv src/csv_model.cpp)
+target_include_directories(slate_csv PUBLIC src)
+target_link_libraries(slate_csv PUBLIC slate_core)
+
 add_library(slate_widgets src/editor_view.cpp src/workspace.cpp src/markdown_preview.cpp src/mermaid_renderer.cpp
-  src/mermaid_view.cpp src/theme.cpp)
-target_link_libraries(slate_widgets PUBLIC slate_core slate_markdown PkgConfig::GTK)
-target_link_libraries(slate_widgets PRIVATE PkgConfig::GIO_UNIX PkgConfig::RSVG)
+  src/mermaid_view.cpp src/csv_preview.cpp src/image_decoder.cpp src/image_preview.cpp src/theme.cpp)
+target_link_libraries(slate_widgets PUBLIC slate_core slate_csv slate_markdown PkgConfig::GTK)
+target_link_libraries(slate_widgets PRIVATE PkgConfig::GIO_UNIX PkgConfig::RSVG PkgConfig::JPEG PkgConfig::PNG)
 if(FONTCONFIG_FOUND)
   target_link_libraries(slate_widgets PRIVATE PkgConfig::FONTCONFIG)
   target_compile_definitions(slate_widgets PRIVATE SLATE_HAVE_FONTCONFIG=1)
@@ -103,6 +109,16 @@ if(BUILD_TESTING)
   target_link_libraries(markdown_model_test PRIVATE slate_markdown)
   add_test(NAME markdown_model COMMAND markdown_model_test)
 
+  add_executable(csv_model_test tests/csv_model_test.cpp)
+  target_link_libraries(csv_model_test PRIVATE slate_csv)
+  add_test(NAME csv_model COMMAND csv_model_test)
+
+  add_executable(csv_preview_test tests/csv_preview_test.cpp)
+  target_link_libraries(csv_preview_test PRIVATE slate_widgets)
+
+  add_executable(image_preview_test tests/image_preview_test.cpp)
+  target_link_libraries(image_preview_test PRIVATE slate_widgets PkgConfig::JPEG PkgConfig::PNG)
+
   add_executable(markdown_preview_test tests/markdown_preview_test.cpp)
   target_link_libraries(markdown_preview_test PRIVATE slate_widgets)
 
@@ -127,6 +143,10 @@ if(BUILD_TESTING)
     set_tests_properties(markdown_tables PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME markdown_preview COMMAND markdown_preview_test)
     set_tests_properties(markdown_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME csv_preview COMMAND csv_preview_test)
+    set_tests_properties(csv_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME image_preview COMMAND image_preview_test)
+    set_tests_properties(image_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME view_input COMMAND view_input_test)
     set_tests_properties(view_input PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   endif()
@@ -143,6 +163,12 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_tests_properties(markdown_tables PROPERTIES TIMEOUT 40 ENVIRONMENT "GDK_BACKEND=x11;G_DEBUG=fatal-criticals")
     add_test(NAME markdown_preview COMMAND ${XVFB_RUN} -a $<TARGET_FILE:markdown_preview_test>)
     set_tests_properties(markdown_preview PROPERTIES TIMEOUT 40
+      ENVIRONMENT "GDK_BACKEND=x11;G_DEBUG=fatal-criticals")
+    add_test(NAME csv_preview COMMAND ${XVFB_RUN} -a $<TARGET_FILE:csv_preview_test>)
+    set_tests_properties(csv_preview PROPERTIES TIMEOUT 30
+      ENVIRONMENT "GDK_BACKEND=x11;G_DEBUG=fatal-criticals")
+    add_test(NAME image_preview COMMAND ${XVFB_RUN} -a $<TARGET_FILE:image_preview_test>)
+    set_tests_properties(image_preview PROPERTIES TIMEOUT 30
       ENVIRONMENT "GDK_BACKEND=x11;G_DEBUG=fatal-criticals")
     add_test(NAME view_input COMMAND ${XVFB_RUN} -a $<TARGET_FILE:view_input_test>)
     set_tests_properties(view_input PROPERTIES TIMEOUT 30
@@ -167,3 +193,9 @@ target_link_libraries(slate_markdown_bench PRIVATE slate_markdown)
 
 add_executable(slate_scroll_bench EXCLUDE_FROM_ALL benchmarks/editor_scroll.cpp)
 target_link_libraries(slate_scroll_bench PRIVATE slate_widgets)
+
+add_executable(slate_csv_bench EXCLUDE_FROM_ALL benchmarks/csv_bench.cpp)
+target_link_libraries(slate_csv_bench PRIVATE slate_widgets)
+
+add_executable(slate_image_bench EXCLUDE_FROM_ALL benchmarks/image_bench.cpp)
+target_link_libraries(slate_image_bench PRIVATE slate_widgets PkgConfig::JPEG PkgConfig::PNG)

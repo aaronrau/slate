@@ -190,6 +190,9 @@ tooltip label { color: @slate_text; }
 #sidebar .workspace-tree.view { -GtkTreeView-vertical-separator: 7; -GtkTreeView-expander-size: 12; }
 #sidebar .workspace-tree:focus { outline-width: 0; }
 #sidebar .workspace-note { color: @slate_muted; font-size: 11px; }
+#image-toolbar { background: @slate_surface; border-bottom: 1px solid @slate_border; }
+#image-toolbar button { min-height: 20px; padding: 1px 8px; font-size: 11px; }
+#image-meta { color: @slate_muted; font-size: 11px; }
 )CSS";
 
 std::string stylesheet(const Palette& p) {
