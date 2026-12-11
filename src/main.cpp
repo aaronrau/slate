@@ -1,6 +1,8 @@
+#include "csv_preview.hpp"
 #include "document.hpp"
 #include "editor_view.hpp"
 #include "file_history.hpp"
+#include "image_preview.hpp"
 #include "markdown_preview.hpp"
 #include "theme.hpp"
 #include "workspace.hpp"
@@ -64,16 +66,37 @@ std::string format_size(uint64_t bytes) {
     return buf;
 }
 
-enum class FileKind { text, markdown, html };
+enum class FileKind { text, markdown, html, csv, image };
 
-FileKind file_kind(const fs::path& path) {
+std::string lower_extension(const fs::path& path) {
     auto ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), g_ascii_tolower);
+    return ext;
+}
+
+FileKind file_kind(const fs::path& path) {
+    const auto ext = lower_extension(path);
     if (ext == ".md" || ext == ".markdown") return FileKind::markdown;
 #ifdef SLATE_HAVE_HTML_PREVIEW
     if (ext == ".html" || ext == ".htm") return FileKind::html;
 #endif
+    if (ext == ".csv") return FileKind::csv;
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") return FileKind::image;
     return FileKind::text;
+}
+
+bool has_source(FileKind kind) { return kind != FileKind::image; }
+bool has_preview(FileKind kind) { return kind != FileKind::text; }
+bool toggleable_preview(FileKind kind) { return has_source(kind) && has_preview(kind); }
+
+const char* syntax_label(const fs::path& path, FileKind kind) {
+    switch (kind) {
+    case FileKind::html: return "HTML";
+    case FileKind::markdown: return "Markdown";
+    case FileKind::csv: return "CSV";
+    case FileKind::image: return lower_extension(path) == ".png" ? "PNG" : "JPEG";
+    default: return "Plain text";
+    }
 }
 
 fs::path history_database(const fs::path& workspace) {
@@ -94,6 +117,8 @@ class Window {
     EditorView editor_;
     Workspace workspace_;
     std::optional<MarkdownPreview> preview_;
+    std::optional<CsvPreview> csv_preview_;
+    std::optional<ImagePreview> image_preview_;
 #ifdef SLATE_HAVE_HTML_PREVIEW
     std::unique_ptr<HtmlPreview> html_preview_;
     GtkWidget* reload_html_item_ = nullptr;
@@ -182,10 +207,17 @@ class Window {
             changed ? "Modified" : (document_.path().empty() ? "New document" : "Saved"));
         if (dot_) gtk_widget_set_visible(dot_, changed);
         std::string info;
+        auto* visible = gtk_stack_get_visible_child(GTK_STACK(stack_));
         if (!in_preview()) {
             info = "Byte " + std::to_string(editor_.cursor()) + "   ·   ";
             if (auto count = editor_.selection_size())
                 info += format_size(count) + " selected   ·   ";
+        } else if (csv_preview_ && visible == csv_preview_->widget()) {
+            if (auto summary = csv_preview_->status_summary(); !summary.empty())
+                info = summary + "   ·   ";
+        } else if (image_preview_ && visible == image_preview_->widget()) {
+            if (auto summary = image_preview_->status_summary(); !summary.empty())
+                info = summary + "   ·   ";
         }
         info += format_size(document_.size());
         gtk_label_set_text(GTK_LABEL(position_), info.c_str());
@@ -216,11 +248,10 @@ class Window {
         fs::path parent = file.empty() ? fs::path{} : file.parent_path().lexically_relative(root_);
         gtk_label_set_text(GTK_LABEL(location_), parent == "." ? "" : display_name(parent).c_str());
         const auto kind = file_kind(file);
-        const bool renderable = kind != FileKind::text;
-        gtk_label_set_text(GTK_LABEL(syntax_), kind == FileKind::html ? "HTML" :
-                           kind == FileKind::markdown ? "Markdown" : "Plain text");
-        gtk_widget_set_visible(modes_, renderable);
-        gtk_widget_set_sensitive(preview_item_, renderable);
+        const bool toggleable = toggleable_preview(kind);
+        gtk_label_set_text(GTK_LABEL(syntax_), syntax_label(file, kind));
+        gtk_widget_set_visible(modes_, toggleable);
+        gtk_widget_set_sensitive(preview_item_, toggleable);
 #ifdef SLATE_HAVE_HTML_PREVIEW
         gtk_widget_set_visible(reload_html_item_, kind == FileKind::html);
 #endif
@@ -261,6 +292,8 @@ class Window {
     void focus_document() {
         auto* child = gtk_stack_get_visible_child(GTK_STACK(stack_));
         if (preview_ && child == preview_->widget()) preview_->focus();
+        else if (csv_preview_ && child == csv_preview_->widget()) csv_preview_->focus();
+        else if (image_preview_ && child == image_preview_->widget()) image_preview_->focus();
 #ifdef SLATE_HAVE_HTML_PREVIEW
         else if (is_html_preview(child)) gtk_widget_grab_focus(child);
 #endif
@@ -269,6 +302,7 @@ class Window {
 
     void set_view(bool rendered, bool refresh = false, const std::string& fragment = {}) {
         const auto kind = file_kind(document_.path());
+        if (kind == FileKind::image) rendered = true;
         auto* previous = gtk_stack_get_visible_child(GTK_STACK(stack_));
         auto* child = editor_.widget();
         if (rendered && kind == FileKind::markdown) {
@@ -284,6 +318,30 @@ class Window {
             child = preview_->widget();
             if (previous != child || refresh || !fragment.empty())
                 preview_->show(document_.snapshot(), editor_.cursor(), fragment);
+        }
+        if (rendered && kind == FileKind::csv) {
+            if (!csv_preview_) {
+                csv_preview_.emplace();
+                csv_preview_->set_palette(appearance_.palette());
+                csv_preview_->on_status_change = [this] { update_status(); };
+                gtk_stack_add_named(GTK_STACK(stack_), csv_preview_->widget(), "csv-preview");
+                gtk_widget_show_all(csv_preview_->widget());
+            }
+            child = csv_preview_->widget();
+            if (previous != child || refresh)
+                csv_preview_->show(document_.snapshot(), editor_.cursor());
+        }
+        if (rendered && kind == FileKind::image) {
+            if (!image_preview_) {
+                image_preview_.emplace();
+                image_preview_->set_palette(appearance_.palette());
+                image_preview_->on_status_change = [this] { update_status(); };
+                gtk_stack_add_named(GTK_STACK(stack_), image_preview_->widget(), "image-preview");
+                gtk_widget_show_all(image_preview_->widget());
+            }
+            child = image_preview_->widget();
+            if (previous != child || refresh)
+                image_preview_->show(document_.snapshot());
         }
 #ifdef SLATE_HAVE_HTML_PREVIEW
         if (rendered && kind == FileKind::html) {
@@ -303,6 +361,8 @@ class Window {
 #endif
         gtk_stack_set_visible_child(GTK_STACK(stack_), child);
         if (previous != child && preview_ && previous == preview_->widget()) preview_->clear();
+        if (previous != child && csv_preview_ && previous == csv_preview_->widget()) csv_preview_->clear();
+        if (previous != child && image_preview_ && previous == image_preview_->widget()) image_preview_->clear();
 #ifdef SLATE_HAVE_HTML_PREVIEW
         if (kind != FileKind::html) release_html_preview_when_idle();
         else if (!rendered && refresh && html_preview_ && !html_preview_idle_) html_preview_->clear();
@@ -392,12 +452,17 @@ class Window {
         history_.remember(document_.path(), editor_.cursor(), in_preview());
         history_.visit(path, visit, close_tab);
         document_ = std::move(opened);
-        editor_.reset();
-        auto cursor = (bytes || offset || !fragment.empty() || !remembered) ? offset : remembered->cursor;
-        if (cursor || bytes) editor_.jump(cursor, bytes);
+        const auto kind = file_kind(path);
+        editor_.reset(has_source(kind));
+        if (has_source(kind)) {
+            auto cursor = (bytes || offset || !fragment.empty() || !remembered) ? offset : remembered->cursor;
+            if (cursor || bytes) editor_.jump(cursor, bytes);
+        }
         update_file();
-        bool preview = file_kind(path) != FileKind::text && !bytes && !start_in_source &&
-                       (!fragment.empty() || !remembered || remembered->preview.value_or(true));
+        bool preview = has_preview(kind) &&
+                       (kind == FileKind::image ||
+                        (!bytes && !start_in_source &&
+                         (!fragment.empty() || !remembered || remembered->preview.value_or(true))));
         set_view(preview, true, fragment);
     }
 
@@ -564,6 +629,9 @@ class Window {
         } else if (GTK_IS_TEXT_VIEW(focus)) {
             if (command == Edit::copy) g_signal_emit_by_name(focus, "copy-clipboard");
             if (command == Edit::select_all) g_signal_emit_by_name(focus, "select-all", TRUE);
+        } else if (csv_preview_ && gtk_widget_is_ancestor(focus, csv_preview_->widget())) {
+            if (command == Edit::copy) csv_preview_->copy();
+            if (command == Edit::select_all) csv_preview_->select_all();
 #ifdef SLATE_HAVE_HTML_PREVIEW
         } else if (is_html_preview(focus)) {
             if (command == Edit::copy) html_preview_->copy();
@@ -575,7 +643,8 @@ class Window {
     void update_edit_items(GtkWidget* focus) {
         bool source = focus && gtk_widget_is_ancestor(focus, editor_.widget()) && !saving_;
         bool entry = focus && GTK_IS_EDITABLE(focus);
-        bool readable = source || entry || (focus && GTK_IS_TEXT_VIEW(focus));
+        bool csv = focus && csv_preview_ && gtk_widget_is_ancestor(focus, csv_preview_->widget());
+        bool readable = source || entry || csv || (focus && GTK_IS_TEXT_VIEW(focus));
 #ifdef SLATE_HAVE_HTML_PREVIEW
         readable = readable || is_html_preview(focus);
 #endif
@@ -662,6 +731,8 @@ class Window {
             appearance_.edit(GTK_WINDOW(win_), [this](const Palette& colors) {
                 editor_.set_palette(colors);
                 if (preview_) preview_->set_palette(colors);
+                if (csv_preview_) csv_preview_->set_palette(colors);
+                if (image_preview_) image_preview_->set_palette(colors);
             });
         });
 
@@ -680,8 +751,9 @@ class Window {
             gtk_widget_set_visible(workspace_.widget(), show);
             if (!show) focus_document();
         });
-        preview_item_ = menu_item(view, "Toggle _Preview", "<Primary><Shift>m",
-                                  [this] { set_view(!in_preview()); });
+        preview_item_ = menu_item(view, "Toggle _Preview", "<Primary><Shift>m", [this] {
+            if (toggleable_preview(file_kind(document_.path()))) set_view(!in_preview());
+        });
 #ifdef SLATE_HAVE_HTML_PREVIEW
         reload_html_item_ = menu_item(view, "Reload _HTML Preview", "<Primary>r", [this] {
             if (html_preview_) html_preview_->show(document_, {}, true);
@@ -748,8 +820,8 @@ class Window {
         source_button_ = gtk_radio_button_new_with_label(nullptr, "Source");
         preview_button_ = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(source_button_),
                                                                       "Preview");
-        gtk_widget_set_tooltip_text(source_button_, "Edit Markdown source");
-        gtk_widget_set_tooltip_text(preview_button_, "Read the rendered document");
+        gtk_widget_set_tooltip_text(source_button_, "Edit source");
+        gtk_widget_set_tooltip_text(preview_button_, "View rendered preview");
         for (auto* button : {source_button_, preview_button_}) {
             gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(button), FALSE);
             gtk_box_pack_start(GTK_BOX(modes_), button, FALSE, FALSE, 0);

@@ -337,10 +337,11 @@ struct EditorView::Impl : std::enable_shared_from_this<EditorView::Impl> {
         consecutive = false;
         changed();
     }
-    void reset() {
+    void reset(bool layout = true) {
         gtk_im_context_reset(im);
         stop_drag();
         rows.invalidate();
+        visible.clear();
         caret = anchor = top = 0;
         caret_display_row.reset();
         top_line = 1;
@@ -351,10 +352,15 @@ struct EditorView::Impl : std::enable_shared_from_this<EditorView::Impl> {
         history_bytes = 0;
         consecutive = false;
         needs_bottom = needs_layout = true;
+        gtk_adjustment_set_value(horizontal, 0);
+        if (!layout) {
+            ++generation;
+            crlf = false;
+            return;
+        }
         auto sample = rows.bytes(0, 8192);
         auto lf = sample.find('\n');
         crlf = lf != sample.npos && lf && sample[lf - 1] == '\r';
-        gtk_adjustment_set_value(horizontal, 0);
         changed();
     }
     void draw(cairo_t* cr) {
@@ -792,7 +798,7 @@ void EditorView::focus() {
     gtk_widget_grab_focus(impl_->area);
     gtk_widget_queue_draw(impl_->area);
 }
-void EditorView::reset() { impl_->reset(); }
+void EditorView::reset(bool layout) { impl_->reset(layout); }
 void EditorView::jump(Pos pos, std::size_t length) {
     gtk_im_context_reset(impl_->im);
     pos = std::min(pos, impl_->doc.size());
