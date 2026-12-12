@@ -4,10 +4,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <fcntl.h>
 #include <memory>
 #include <string>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -180,12 +184,60 @@ public:
     int fd;
 };
 
-struct stat regular_file(int folder, const fs::path& name) {
+struct stat regular_file(int folder, const fs::path& name, const char* action = "delete") {
     struct stat info{};
     if (::fstatat(folder, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) < 0)
         throw std::system_error(errno, std::generic_category(), "Inspect file");
-    if (!S_ISREG(info.st_mode)) throw std::runtime_error("Select a regular file to delete.");
+    if (!S_ISREG(info.st_mode))
+        throw std::runtime_error(std::string("Select a regular file to ") + action + ".");
     return info;
+}
+
+void validate_leaf_name(const std::string& name) {
+    const fs::path leaf(name);
+    if (name.find_first_not_of(" \t\r\n") == std::string::npos || leaf.has_parent_path() ||
+        name == "." || name == ".." || name.find('\\') != std::string::npos ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+        throw std::runtime_error("Enter a file name without a folder path.");
+}
+
+std::string lower_ext(const fs::path& path) {
+    auto ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), g_ascii_tolower);
+    return ext;
+}
+
+std::string with_extension_name(const fs::path& path, const char* ext) {
+    const auto filename = path.filename().string();
+    const auto dot = filename.rfind('.');
+    if (dot != std::string::npos && dot > 0) return filename.substr(0, dot) + ext;
+    return filename + ext;
+}
+
+void rename_no_replace(int dirfd, const fs::path& old_name, const fs::path& new_name) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned noreplace = 1u; // RENAME_NOREPLACE
+    if (::syscall(SYS_renameat2, dirfd, old_name.c_str(), dirfd, new_name.c_str(), noreplace) == 0)
+        return;
+    if (errno == EEXIST)
+        throw std::runtime_error("A file or folder named “" + display_path(new_name) + "” already exists.");
+    if (errno != ENOSYS && errno != EINVAL)
+        throw std::system_error(errno, std::generic_category(), "Rename file");
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (::renameatx_np(dirfd, old_name.c_str(), dirfd, new_name.c_str(), RENAME_EXCL) == 0)
+        return;
+    if (errno == EEXIST)
+        throw std::runtime_error("A file or folder named “" + display_path(new_name) + "” already exists.");
+    if (errno != ENOTSUP && errno != EINVAL)
+        throw std::system_error(errno, std::generic_category(), "Rename file");
+#endif
+    struct stat existing{};
+    if (::fstatat(dirfd, new_name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0)
+        throw std::runtime_error("A file or folder named “" + display_path(new_name) + "” already exists.");
+    if (errno != ENOENT)
+        throw std::system_error(errno, std::generic_category(), "Rename file");
+    if (::renameat(dirfd, old_name.c_str(), dirfd, new_name.c_str()) < 0)
+        throw std::system_error(errno, std::generic_category(), "Rename file");
 }
 
 } // namespace
@@ -194,7 +246,9 @@ struct Workspace::Impl : std::enable_shared_from_this<Impl> {
     explicit Impl(Workspace& owner) : owner(owner) {}
 
     Workspace& owner;
-    GtkWidget *box{}, *entry{}, *files_btn{}, *content_btn{}, *tree{}, *status{}, *delete_btn{};
+    GtkWidget *box{}, *entry{}, *files_btn{}, *content_btn{}, *tree{}, *status{}, *delete_btn{}, *rename_btn{};
+    GtkWidget *row_menu{};
+    fs::path menu_target;
     GtkTreeStore *browser{}, *results{};
     fs::path root;
     fs::path physical_root;
@@ -209,6 +263,10 @@ struct Workspace::Impl : std::enable_shared_from_this<Impl> {
 
     ~Impl() {
         shutdown();
+        if (row_menu) {
+            gtk_widget_destroy(row_menu);
+            g_object_unref(row_menu);
+        }
         if (box) {
             gtk_widget_destroy(box);
             g_object_unref(box);
@@ -283,6 +341,15 @@ struct Workspace::Impl : std::enable_shared_from_this<Impl> {
             auto folder = target.first == file_row ? target.second.parent_path() : target.second;
             if (self.owner.on_new_file) self.owner.on_new_file(folder.empty() ? self.root : folder);
         }), this);
+        // Packed to the left of New File so existing right-aligned buttons keep their positions.
+        rename_btn = action_button("document-edit-symbolic", "Rename File");
+        gtk_widget_set_sensitive(rename_btn, FALSE);
+        g_signal_connect(rename_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer p) {
+            auto& self = *static_cast<Impl*>(p);
+            const auto target = self.selected();
+            if (target.first == file_row && self.owner.on_rename_file)
+                self.owner.on_rename_file(target.second);
+        }), this);
 
         entry = gtk_search_entry_new();
         add_class(entry, "workspace-search");
@@ -334,7 +401,11 @@ struct Workspace::Impl : std::enable_shared_from_this<Impl> {
         g_signal_connect(gtk_tree_view_get_selection(view), "changed",
             G_CALLBACK(+[](GtkTreeSelection*, gpointer p) {
                 auto& self = *static_cast<Impl*>(p);
-                if (!self.closed) gtk_widget_set_sensitive(self.delete_btn, self.selected().first == file_row);
+                if (!self.closed) {
+                    const bool is_file = self.selected().first == file_row;
+                    gtk_widget_set_sensitive(self.delete_btn, is_file);
+                    gtk_widget_set_sensitive(self.rename_btn, is_file);
+                }
             }), this);
         gtk_tree_view_set_headers_visible(view, FALSE);
         gtk_tree_view_set_enable_search(view, FALSE);
@@ -377,6 +448,12 @@ struct Workspace::Impl : std::enable_shared_from_this<Impl> {
         g_signal_connect(tree, "row-activated", G_CALLBACK(+[](GtkTreeView*, GtkTreePath* path,
                                                                GtkTreeViewColumn*, gpointer p) {
             static_cast<Impl*>(p)->activate(path);
+        }), this);
+        g_signal_connect(tree, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* event,
+                                                                    gpointer p) -> gboolean {
+            if (event->type == GDK_BUTTON_PRESS && event->button == 3)
+                return static_cast<Impl*>(p)->popup_row_menu(event);
+            return FALSE;
         }), this);
         g_signal_connect(entry, "key-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventKey* key,
                                                                    gpointer p) -> gboolean {
@@ -526,6 +603,85 @@ struct Workspace::Impl : std::enable_shared_from_this<Impl> {
                 break;
             } while (gtk_tree_model_iter_next(model, &child));
         }
+    }
+
+    gboolean popup_row_menu(GdkEventButton* event) {
+        auto* view = GTK_TREE_VIEW(tree);
+        GtkTreePath* path = nullptr;
+        if (!gtk_tree_view_get_path_at_pos(view, int(event->x), int(event->y), &path, nullptr, nullptr, nullptr))
+            return FALSE;
+        auto* model = gtk_tree_view_get_model(view);
+        GtkTreeIter iter;
+        const bool valid = gtk_tree_model_get_iter(model, &iter, path);
+        const int kind = valid ? row_kind(model, &iter) : note_row;
+        if (valid && kind == file_row) {
+            gtk_tree_selection_select_path(gtk_tree_view_get_selection(view), path);
+            menu_target = iter_path(model, &iter);
+        }
+        gtk_tree_path_free(path);
+        if (!valid || kind != file_row) return FALSE;
+
+        if (row_menu) {
+            gtk_widget_destroy(row_menu);
+            g_object_unref(row_menu);
+        }
+        row_menu = gtk_menu_new();
+        g_object_ref_sink(row_menu);
+        auto add_item = [&](const char* title, GCallback cb) {
+            auto* item = gtk_menu_item_new_with_label(title);
+            gtk_menu_shell_append(GTK_MENU_SHELL(row_menu), item);
+            g_signal_connect(item, "activate", cb, this);
+        };
+        add_item("Rename File…", G_CALLBACK(+[](GtkMenuItem*, gpointer p) {
+            auto& self = *static_cast<Impl*>(p);
+            if (self.owner.on_rename_file) self.owner.on_rename_file(self.menu_target);
+        }));
+        const auto ext = lower_ext(menu_target);
+        if (ext == ".md" || ext == ".markdown") {
+            add_item("Rename to .txt", G_CALLBACK(+[](GtkMenuItem*, gpointer p) {
+                auto& self = *static_cast<Impl*>(p);
+                if (self.owner.on_quick_rename_file)
+                    self.owner.on_quick_rename_file(self.menu_target, with_extension_name(self.menu_target, ".txt"));
+            }));
+        } else if (ext == ".txt" || ext.empty()) {
+            add_item("Rename to .md", G_CALLBACK(+[](GtkMenuItem*, gpointer p) {
+                auto& self = *static_cast<Impl*>(p);
+                if (self.owner.on_quick_rename_file)
+                    self.owner.on_quick_rename_file(self.menu_target, with_extension_name(self.menu_target, ".md"));
+            }));
+        }
+        gtk_menu_shell_append(GTK_MENU_SHELL(row_menu), gtk_separator_menu_item_new());
+        add_item("Delete File…", G_CALLBACK(+[](GtkMenuItem*, gpointer p) {
+            auto& self = *static_cast<Impl*>(p);
+            if (self.owner.on_delete_file) self.owner.on_delete_file(self.menu_target);
+        }));
+        gtk_widget_show_all(row_menu);
+        gtk_menu_popup_at_pointer(GTK_MENU(row_menu), reinterpret_cast<GdkEvent*>(event));
+        return TRUE;
+    }
+
+    void file_renamed(const fs::path& old_path, const fs::path& new_path) {
+        const auto parent = old_path.parent_path();
+        auto found = folders.find(parent);
+        if (found != folders.end()) {
+            auto& folder = found->second;
+            if (!folder.complete) {
+                folder.changed.insert(old_path);
+                folder.changed.insert(new_path);
+            }
+            auto* model = GTK_TREE_MODEL(browser);
+            GtkTreeIter row;
+            bool exists = gtk_tree_model_iter_children(model, &row, &folder.row);
+            while (exists && (row_kind(model, &row) != file_row || iter_path(model, &row) != old_path))
+                exists = gtk_tree_model_iter_next(model, &row);
+            if (exists) {
+                const auto label = escape(display_path(new_path.filename()));
+                const auto tip = escape(display_path(new_path));
+                gtk_tree_store_set(browser, &row, markup_col, label.c_str(), path_col, new_path.c_str(),
+                                   tooltip_col, tip.c_str(), -1);
+            }
+        }
+        if (showing_results()) query_changed();
     }
 
     void file_changed(const fs::path& path, bool created) {
@@ -694,11 +850,8 @@ GtkWidget* Workspace::widget() const { return impl_->box; }
 void Workspace::set_root(const fs::path& path) { impl_->set_root(path); }
 
 fs::path Workspace::create_file(const fs::path& folder, const std::string& name) {
+    validate_leaf_name(name);
     const fs::path leaf(name);
-    if (name.find_first_not_of(" \t\r\n") == std::string::npos || leaf.has_parent_path() ||
-        name == "." || name == ".." || name.find('\\') != std::string::npos ||
-        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
-        throw std::runtime_error("Enter a file name without a folder path.");
     Directory parent(impl_->physical_root, folder.lexically_relative(impl_->root));
     const auto file = ::openat(parent.fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (file < 0 && errno == EEXIST)
@@ -708,6 +861,34 @@ fs::path Workspace::create_file(const fs::path& folder, const std::string& name)
     const auto path = folder / leaf;
     impl_->file_changed(path, true);
     return path;
+}
+
+fs::path Workspace::rename_file(const fs::path& file, const std::string& new_name) {
+    validate_leaf_name(new_name);
+    const fs::path old_leaf = file.filename();
+    const fs::path new_leaf(new_name);
+    if (old_leaf == new_leaf) return file;
+    const auto folder = file.parent_path();
+    const auto relative = folder.lexically_relative(impl_->root);
+    const bool inside_workspace = !relative.empty() && !relative.is_absolute() &&
+                                  std::find(relative.begin(), relative.end(), "..") == relative.end();
+    if (inside_workspace) {
+        Directory parent(impl_->physical_root, relative);
+        regular_file(parent.fd, old_leaf, "rename");
+        rename_no_replace(parent.fd, old_leaf, new_leaf);
+    } else {
+        std::error_code ec;
+        const auto physical_parent = fs::canonical(folder, ec);
+        if (ec) throw std::system_error(ec, "Open folder");
+        const int dirfd = ::open(physical_parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dirfd < 0) throw std::system_error(errno, std::generic_category(), "Open folder");
+        struct Close { int fd; ~Close() { ::close(fd); } } guard{dirfd};
+        regular_file(dirfd, old_leaf, "rename");
+        rename_no_replace(dirfd, old_leaf, new_leaf);
+    }
+    const auto renamed = folder / new_leaf;
+    if (inside_workspace) impl_->file_renamed(file, renamed);
+    return renamed;
 }
 
 bool Workspace::delete_file(const fs::path& path, const std::function<bool()>& confirm) {

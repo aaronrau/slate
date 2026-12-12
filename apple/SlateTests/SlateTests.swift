@@ -616,4 +616,94 @@ final class SlateTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(narrowScale, 10.0 / 13 - 0.001)
         XCTAssertEqual(narrowResult["pannable"] as? Bool, true)
     }
+
+    @MainActor
+    func testRenameExtensionBetweenTxtAndMdPreservesEditsAndHistory() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = base.appendingPathComponent("workspace")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let database = base.appendingPathComponent("history.sqlite")
+        let history = NavigationHistory(store: try XCTUnwrap(HistoryStore(url: database)))
+        let model = EditorModel(history: history)
+        let workspace = WorkspaceModel(documents: folder)
+        let txtURL = folder.appendingPathComponent("notes.txt")
+        let takenURL = folder.appendingPathComponent("taken.md")
+        try Data("- [ ] First\n".utf8).write(to: txtURL)
+        try Data("occupied".utf8).write(to: takenURL)
+
+        model.open(txtURL)
+        try await waitUntil { !model.busy }
+        XCTAssertFalse(model.markdown)
+        model.edit("- [ ] First\n- [x] Unsaved\n", caret: NSRange(location: 0, length: 0), composing: false)
+        XCTAssertTrue(model.dirty)
+
+        // Collision must be rejected without clobbering taken.md.
+        let colliding = FileRename(access: try XCTUnwrap(model.file), tabID: model.history.active)
+        XCTAssertThrowsError(try colliding.perform(newName: "taken.md"))
+        XCTAssertEqual(try String(contentsOf: takenURL, encoding: .utf8), "occupied")
+
+        // Rename .txt -> .md preserves dirty edits and updates tab history.
+        model.confirmRename(colliding, newName: filenameWithExtension("notes.txt", extension: ".md"), workspace: workspace)
+        try await waitUntil { !model.busy && model.title == "notes.md" }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.markdown)
+        XCTAssertTrue(model.dirty)
+        XCTAssertEqual(model.history.visibleTabs.map(\.name), ["notes.md"])
+
+        // Switch to Preview, then rename .md -> .txt: leaves Preview and keeps edits.
+        model.preview = true
+        let back = FileRename(access: try XCTUnwrap(model.file), tabID: model.history.active)
+        model.confirmRename(back, newName: filenameWithExtension("notes.md", extension: ".txt"), workspace: workspace)
+        try await waitUntil { !model.busy && model.title == "notes.txt" }
+        XCTAssertFalse(model.markdown)
+        XCTAssertFalse(model.preview)
+        XCTAssertTrue(model.dirty)
+        model.save()
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(try String(contentsOf: txtURL, encoding: .utf8), "- [ ] First\n- [x] Unsaved\n")
+    }
+
+    @MainActor
+    func testPreviewChecklistToggleAndInlineEditUpdatesDocument() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("tasks.md")
+        try Data("# Ideas\n\n- [ ] Check me\n\nOld text.\n".utf8).write(to: file)
+
+        let model = EditorModel(history: NavigationHistory())
+        model.open(file)
+        try await waitUntil { !model.busy }
+        XCTAssertTrue(model.preview)
+
+        let controller = PreviewController()
+        let web = controller.makeView()
+        web.frame = CGRect(x: 0, y: 0, width: 600, height: 500)
+        controller.update(web, PreviewContent(model.pageRevision, Appearance(), editable: true) {
+            model.currentPreviewMarkdown()
+        }) { offset, erase, text, coalesce in
+            model.applyPreviewEdit(offset: offset, erase: erase, text: text, coalesce: coalesce)
+        }
+
+        for _ in 0..<180 {
+            if (try? await web.evaluateJavaScript("document.querySelectorAll('.task-box').length === 1")) as? Bool == true { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        _ = try await web.evaluateJavaScript("document.querySelector('.task-box').click(); true")
+        _ = try await web.evaluateJavaScript("""
+            (() => {
+              document.querySelector('p[data-src]').click();
+              const ta = document.querySelector('.inline-editor');
+              ta.value = 'Updated **live** text.';
+              ta.dispatchEvent(new Event('input', {bubbles: true}));
+              window.slatePreview.commit();
+              return true;
+            })()
+            """)
+        try await waitUntil { model.dirty && model.currentPreviewMarkdown().contains("Updated **live** text.") }
+        model.save()
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "# Ideas\n\n- [x] Check me\n\nUpdated **live** text.\n")
+    }
 }

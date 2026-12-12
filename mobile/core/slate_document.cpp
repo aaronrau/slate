@@ -54,6 +54,17 @@ int slate_document_open_fd(SlateDocument* doc, int fd, const char* name) {
     return attempt(doc, [&] { doc->core.open_descriptor(fd, name ? name : ""); });
 }
 
+int slate_document_relocate(SlateDocument* doc, const char* path) {
+    return attempt(doc, [&] {
+        if (!path || !*path) throw std::invalid_argument("Choose a file");
+        doc->core.relocate(path);
+    });
+}
+
+int slate_document_rebind_fd(SlateDocument* doc, int fd, const char* name) {
+    return attempt(doc, [&] { doc->core.rebind_descriptor(fd, name ? name : ""); });
+}
+
 int slate_document_save(SlateDocument* doc, const char* path) {
     return attempt(doc, [&] { doc->core.save(path ? path : ""); });
 }

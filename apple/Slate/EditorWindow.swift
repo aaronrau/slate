@@ -82,6 +82,11 @@ struct EditorWindow: View {
                                             set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK") { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
+        .sheet(item: $model.renameTarget) { target in
+            RenameFileForm(target: target) { nextName in
+                model.confirmRename(target, newName: nextName, workspace: workspace)
+            }
+        }
         #if os(iOS)
         .onChange(of: model.needsSaveAs) { shown in
             if shown { exportName = model.file?.url.lastPathComponent ?? "Untitled.txt" }
@@ -102,13 +107,27 @@ struct EditorWindow: View {
             #if os(macOS)
             let size = min(max(textSize, textSizeRange.lowerBound), textSizeRange.upperBound)
             if model.preview && model.page.isUTF8 {
-                PreviewView(content: PreviewContent(model.page, appearance, fontSize: size))
+                PreviewView(
+                    content: PreviewContent(model.pageRevision, appearance, editable: !model.busy && model.page.isUTF8, fontSize: size) {
+                        model.currentPreviewMarkdown()
+                    },
+                    onEdit: { offset, erase, text, coalesce in
+                        model.applyPreviewEdit(offset: offset, erase: erase, text: text, coalesce: coalesce)
+                    }
+                )
             } else {
                 SourceView(model: model, appearance: appearance, textSize: size)
             }
             #else
             if model.preview && model.page.isUTF8 {
-                PreviewView(content: PreviewContent(model.page, appearance))
+                PreviewView(
+                    content: PreviewContent(model.pageRevision, appearance, editable: !model.busy && model.page.isUTF8) {
+                        model.currentPreviewMarkdown()
+                    },
+                    onEdit: { offset, erase, text, coalesce in
+                        model.applyPreviewEdit(offset: offset, erase: erase, text: text, coalesce: coalesce)
+                    }
+                )
             } else {
                 SourceView(model: model, appearance: appearance)
             }
@@ -195,6 +214,15 @@ struct EditorWindow: View {
                 Button("Open Folder…", systemImage: "folder") { pickFolder() }
                 Button("Save As…", systemImage: "square.and.arrow.up") { model.needsSaveAs = true }
                 if let file = model.file {
+                    Button("Rename File…", systemImage: "pencil") { model.requestRename(file, tabID: model.history.active) }
+                        .accessibilityIdentifier("current-rename-file").disabled(model.busy)
+                    if let altExt = alternateTextExtension(for: file.url.lastPathComponent) {
+                        let nextName = filenameWithExtension(file.url.lastPathComponent, extension: altExt)
+                        Button("Rename to \(altExt)", systemImage: "arrow.left.arrow.right") {
+                            model.confirmRename(FileRename(access: file, tabID: model.history.active), newName: nextName, workspace: workspace)
+                        }
+                        .accessibilityIdentifier("current-rename-ext").disabled(model.busy)
+                    }
                     Button("Show in Folder", systemImage: "folder") { showInFolder(file) }.accessibilityIdentifier("current-show-folder")
                     Button("Delete File…", systemImage: "trash", role: .destructive) { model.requestDeletion(file, tabID: model.history.active) }
                         .accessibilityIdentifier("current-delete-file").disabled(model.busy)
@@ -346,5 +374,58 @@ struct TabStrip: View {
             if selected { Rectangle().fill(appearance.color(.accent)).frame(height: 2) }
         }
         .contentShape(Rectangle())
+    }
+}
+
+private struct RenameFileForm: View {
+    let target: FileRename
+    let submit: (String) -> Void
+    @State private var name: String
+    @FocusState private var editingName: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    init(target: FileRename, submit: @escaping (String) -> Void) {
+        self.target = target
+        self.submit = submit
+        _name = State(initialValue: target.currentName)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("File name", text: $name)
+                    .focused($editingName).autocorrectionDisabled().accessibilityIdentifier("rename-file-name")
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                HStack(spacing: 12) {
+                    Text("Extension").foregroundStyle(.secondary)
+                    Spacer()
+                    Button(".md") {
+                        if !name.isEmpty { name = filenameWithExtension(name, extension: ".md") }
+                    }.buttonStyle(.bordered).accessibilityIdentifier("rename-ext-md")
+                    Button(".txt") {
+                        if !name.isEmpty { name = filenameWithExtension(name, extension: ".txt") }
+                    }.buttonStyle(.bordered).accessibilityIdentifier("rename-ext-txt")
+                }
+            }.formStyle(.grouped)
+            .navigationTitle("Rename File")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Rename") {
+                        dismiss()
+                        submit(name)
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name == target.currentName)
+                }
+            }
+        }
+        .onAppear { editingName = true }
+        #if os(macOS)
+        .frame(minWidth: 360, minHeight: 190)
+        #else
+        .presentationDetents([.medium, .large])
+        #endif
     }
 }

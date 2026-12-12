@@ -37,7 +37,7 @@ final class WorkspaceTree implements AutoCloseable {
 
     private static final class Node {
         final Workspace workspace;
-        final Uri uri;
+        Uri uri;
         final boolean folder;
         final Node parent;
         String name;
@@ -339,11 +339,64 @@ final class WorkspaceTree implements AutoCloseable {
         if (target.folder) menu.getMenu().add("New file here…")
             .setOnMenuItemClickListener(item -> { askName(target); return true; });
         else {
+            menu.getMenu().add("Rename file…")
+                .setOnMenuItemClickListener(item -> { ui.promptRename(target.uri, target.name); return true; });
+            String altExt = Workspace.alternateTextExtension(target.name);
+            if (altExt != null) {
+                String nextName = Workspace.withExtension(target.name, altExt);
+                menu.getMenu().add("Rename to " + altExt)
+                    .setOnMenuItemClickListener(item -> { ui.renameFile(target.uri, target.name, nextName); return true; });
+            }
             menu.getMenu().add("Show in folder…").setOnMenuItemClickListener(item -> { showFolder(target.uri); return true; });
             menu.getMenu().add("Delete file…")
-            .setOnMenuItemClickListener(item -> { ui.deleteFile(target.uri, target.name); return true; });
+                .setOnMenuItemClickListener(item -> { ui.deleteFile(target.uri, target.name); return true; });
         }
         menu.show();
+    }
+
+    private void updateRenamedNode(Node node, Uri oldUri, Uri newUri, String newName) {
+        if (node.children == null) return;
+        boolean updated = false;
+        for (Node child : node.children) {
+            if (!child.folder && sameDocument(child.uri, oldUri)) {
+                child.uri = node.workspace != null && DocumentsContract.isDocumentUri(ui, newUri)
+                    ? DocumentsContract.buildDocumentUriUsingTree(node.workspace.tree, DocumentsContract.getDocumentId(newUri))
+                    : newUri;
+                child.name = newName;
+                updated = true;
+            } else if (child.folder) {
+                updateRenamedNode(child, oldUri, newUri, newName);
+            }
+        }
+        if (updated) {
+            node.children.sort(Comparator.comparing((Node n) -> n.folder).reversed()
+                .thenComparing(n -> n.name, String.CASE_INSENSITIVE_ORDER));
+        }
+    }
+
+    void renamed(Uri oldUri, Uri newUri, String newName) {
+        Node standalone = null;
+        Uri standaloneKey = null;
+        for (Map.Entry<Uri, Node> e : grants.entrySet()) {
+            Node n = e.getValue();
+            if (!n.folder && sameDocument(n.uri, oldUri)) {
+                standaloneKey = e.getKey();
+                standalone = n;
+            } else if (n.folder) {
+                updateRenamedNode(n, oldUri, newUri, newName);
+            }
+        }
+        if (standalone != null) {
+            grants.remove(standaloneKey);
+            standalone.uri = newUri;
+            standalone.name = newName;
+            standalone.named = true;
+            grants.put(newUri, standalone);
+            prefs.edit().remove("label/" + standaloneKey).putString("label/" + newUri, newName).apply();
+        }
+        if (sameDocument(selected, oldUri)) selected = newUri;
+        rebuild();
+        if (search.active()) search.restart();
     }
 
     void created(Uri parent, Uri file) {

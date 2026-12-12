@@ -9,6 +9,7 @@ final class NativeDocument implements AutoCloseable {
     private static native long create();
     private static native void destroy(long document);
     private static native void openFd(long document, int fd);
+    private static native void rebindFd(long document, int fd);
     private static native void openFile(long document, byte[] path);
     private static native void saveFile(long document, byte[] path);
     private static native long length(long document);
@@ -19,6 +20,7 @@ final class NativeDocument implements AutoCloseable {
     private long handle = create();
 
     void open(int fd) { openFd(handle, fd); }
+    void rebind(int fd) { rebindFd(handle, fd); }
     void open(File path) { openFile(handle, path.getAbsolutePath().getBytes(UTF_8)); }
     void save(File path) { saveFile(handle, path.getAbsolutePath().getBytes(UTF_8)); }
     long size() { return length(handle); }

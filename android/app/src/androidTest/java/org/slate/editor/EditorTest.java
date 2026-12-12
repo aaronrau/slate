@@ -389,6 +389,146 @@ public final class EditorTest extends ActivityInstrumentationTestCase2<MainActiv
         } finally { resolver.delete(uri, null, null); }
     }
 
+    public void testMarkdownChecklistToggleAndInlinePreviewEdit() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        String initial = "# Slate Ideas\n\n- [ ] First task\n- [x] Second task\n\nOriginal paragraph.\n";
+        Uri uri = create(".md", initial.getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, uri));
+            getActivity();
+            await("opening Markdown preview", () -> view(PreviewPane.class, null) != null);
+            PreviewPane web = onUi(() -> view(PreviewPane.class, null));
+            AtomicReference<String> probe = new AtomicReference<>("");
+            await("rendering enabled task checkboxes", () -> {
+                web.evaluateJavascript(
+                    "(()=>{const b=document.querySelectorAll('.task-box');" +
+                    "return b.length===2&&!b[0].disabled&&!b[0].checked&&b[1].checked})()", probe::set);
+                return "true".equals(probe.get());
+            });
+            // Toggle first checkbox checked and second checkbox unchecked directly in Preview.
+            onUi(() -> {
+                web.evaluateJavascript(
+                    "(()=>{const b=document.querySelectorAll('.task-box');b[0].click();b[1].click();})()", null);
+                return null;
+            });
+            await("checkbox toggles mark file dirty", () -> view(Button.class, "Save file").isEnabled());
+            // Click paragraph to activate inline block editor, edit text and add a new checklist item.
+            onUi(() -> {
+                web.evaluateJavascript(
+                    "(()=>{const p=document.querySelector('p[data-src]');p.click();" +
+                    "const ta=document.querySelector('.inline-editor');if(!ta)return 'missing';" +
+                    "ta.value='Edited **preview** line.\\n\\n- [ ] Added item';" +
+                    "ta.dispatchEvent(new Event('input',{bubbles:true}));" +
+                    "window.slatePreview.commit();return 'ok'})()", probe::set);
+                return null;
+            });
+            await("inline preview edit renders bold and new checkbox", () -> {
+                web.evaluateJavascript(
+                    "(()=>{const b=document.querySelectorAll('.task-box');" +
+                    "const s=document.querySelector('strong');" +
+                    "return b.length===3&&!b[2].checked&&s?.textContent==='preview'})()", probe::set);
+                return "true".equals(probe.get());
+            });
+            // Toggle the newly added checklist item and save to disk!
+            onUi(() -> {
+                web.evaluateJavascript("document.querySelectorAll('.task-box')[2].click()", null);
+                return null;
+            });
+            Thread.sleep(200);
+            onUi(() -> { view(Button.class, "Save file").performClick(); return null; });
+            await("saving preview edits to storage", () ->
+                view(Button.class, "More options").isEnabled() && !view(Button.class, "Save file").isEnabled());
+            String expected = "# Slate Ideas\n\n- [x] First task\n- [ ] Second task\n\nEdited **preview** line.\n\n- [x] Added item\n";
+            try (InputStream input = resolver.openInputStream(uri); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] block = new byte[4096]; int n;
+                while ((n = input.read(block)) >= 0) bytes.write(block, 0, n);
+                assertEquals(expected, new String(bytes.toByteArray(), UTF_8));
+            }
+            // Switching to Source must show the exact same updated Markdown.
+            onUi(() -> { view(Button.class, "Switch preview").performClick(); return null; });
+            await("Source reflects preview edits", () ->
+                view(EditText.class, null) != null && expected.equals(view(EditText.class, null).getText().toString()));
+        } finally { resolver.delete(uri, null, null); }
+    }
+
+    public void testMediaStoreRenameAndSaveDirect() throws Exception {
+        if (Build.VERSION.SDK_INT < 29) return;
+        Context context = getInstrumentation().getTargetContext();
+        ContentResolver resolver = context.getContentResolver();
+        Uri uri = create(".txt", "- [ ] Draft\n".getBytes(UTF_8));
+        try (EditorFile editor = EditorFile.open(context, uri)) {
+            editor.document.replace(editor.document.size(), 0, "- [x] Unsaved item\n".getBytes(UTF_8));
+            editor.dirty = true;
+            String mdName = Workspace.withExtension(editor.name, ".md");
+            Workspace.Renamed r1 = Workspace.rename(context, uri, mdName);
+            editor.relocate(context, r1.uri(), r1.name());
+            String txtName = Workspace.withExtension(r1.name(), ".txt");
+            Workspace.Renamed r2 = Workspace.rename(context, r1.uri(), txtName);
+            editor.relocate(context, r2.uri(), r2.name());
+            editor.save(context, r2.uri());
+            try (InputStream input = resolver.openInputStream(r2.uri()); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] block = new byte[4096]; int n;
+                while ((n = input.read(block)) >= 0) bytes.write(block, 0, n);
+                assertEquals("- [ ] Draft\n- [x] Unsaved item\n", new String(bytes.toByteArray(), UTF_8));
+            }
+        } finally { resolver.delete(uri, null, null); }
+    }
+
+    public void testRenameExtensionBetweenTxtAndMdPreservesEdits() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        Uri uri = create(".txt", "- [ ] Draft\n".getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_EDIT, uri));
+            MainActivity activity = getActivity();
+            await("opening txt file in Source", () ->
+                view(EditText.class, null) != null && "- [ ] Draft\n".equals(view(EditText.class, null).getText().toString()));
+            assertNull(onUi(() -> view(Button.class, "Switch preview")));
+            // Make an unsaved edit before renaming .txt -> .md.
+            onUi(() -> {
+                EditText ed = view(EditText.class, null);
+                ed.getText().append("- [x] Unsaved item\n");
+                return null;
+            });
+            String currentName = onUi(() -> {
+                try (android.database.Cursor c = resolver.query(uri,
+                        new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                    return c != null && c.moveToFirst() ? c.getString(0) : "test.txt";
+                }
+            });
+            String mdName = Workspace.withExtension(currentName, ".md");
+            onUi(() -> { activity.renameFile(uri, currentName, mdName); return null; });
+            await("Preview button appears after renaming .txt to .md", () ->
+                view(Button.class, "Switch preview") != null && view(Button.class, "Save file").isEnabled());
+            // Switch into Preview and confirm unsaved Markdown checklist renders.
+            onUi(() -> { view(Button.class, "Switch preview").performClick(); return null; });
+            await("Markdown preview opens for renamed file", () -> view(PreviewPane.class, null) != null);
+            PreviewPane web = onUi(() -> view(PreviewPane.class, null));
+            AtomicReference<String> count = new AtomicReference<>("");
+            await("unsaved checklist items render in preview", () -> {
+                web.evaluateJavascript("document.querySelectorAll('.task-box').length", count::set);
+                return "2".equals(count.get());
+            });
+            // Rename back .md -> .txt while in Preview: must return to Source keeping unsaved edits!
+            String txtName = Workspace.withExtension(mdName, ".txt");
+            onUi(() -> { activity.renameFile(uri, mdName, txtName); return null; });
+            await("renaming .md to .txt returns to Source with edits intact", () ->
+                view(PreviewPane.class, null) == null && view(Button.class, "Switch preview") == null &&
+                view(EditText.class, null) != null &&
+                "- [ ] Draft\n- [x] Unsaved item\n".equals(view(EditText.class, null).getText().toString()));
+            // Save and verify persisted bytes.
+            onUi(() -> { view(Button.class, "Save file").performClick(); return null; });
+            await("saving renamed file", () ->
+                view(Button.class, "More options").isEnabled() && !view(Button.class, "Save file").isEnabled());
+            try (InputStream input = resolver.openInputStream(uri); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                byte[] block = new byte[4096]; int n;
+                while ((n = input.read(block)) >= 0) bytes.write(block, 0, n);
+                assertEquals("- [ ] Draft\n- [x] Unsaved item\n", new String(bytes.toByteArray(), UTF_8));
+            }
+        } finally { resolver.delete(uri, null, null); }
+    }
+
     private void sendTouch(long down, int action, float x, float y) {
         MotionEvent touch = MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, x, y, 0);
         touch.setSource(InputDevice.SOURCE_TOUCHSCREEN);

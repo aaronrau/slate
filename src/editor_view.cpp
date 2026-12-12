@@ -445,8 +445,8 @@ struct EditorView::Impl : std::enable_shared_from_this<EditorView::Impl> {
         needs_layout = needs_bottom = true;
         widest = 0;
     }
-    void edit(Pos pos, Pos count, std::string_view text, bool typing = false) {
-        if (!enabled() || (!count && text.empty())) return;
+    void apply_edit_impl(Pos pos, Pos count, std::string_view text, bool typing, bool reveal_caret) {
+        if (!count && text.empty()) return;
         bool keep = count <= history_limit && text.size() + sizeof(Edit) <= history_limit - count;
         Edit entry{pos, caret, anchor, {}, {}};
         if (keep) {
@@ -477,17 +477,20 @@ struct EditorView::Impl : std::enable_shared_from_this<EditorView::Impl> {
         consecutive = typing && count == 0;
         caret = anchor = pos + text.size();
         preferred_x = -1;
-        changed();
+        changed(reveal_caret);
+    }
+    void edit(Pos pos, Pos count, std::string_view text, bool typing = false) {
+        if (!enabled()) return;
+        apply_edit_impl(pos, count, text, typing, true);
     }
     void insert(std::string_view text, bool typing = false) {
         auto [a, b] = std::minmax(caret, anchor);
         edit(a, b - a, text, typing);
     }
-    void history(bool redo) {
-        if (!enabled()) return;
+    bool history_impl(bool redo, bool reveal_caret) {
         auto& source = redo ? future : past;
         auto& dest = redo ? past : future;
-        if (source.empty()) return;
+        if (source.empty()) return false;
         const auto& e = source.back();
         if (redo) {
             modify(e.pos, e.before.size(), e.after);
@@ -501,7 +504,11 @@ struct EditorView::Impl : std::enable_shared_from_this<EditorView::Impl> {
         source.pop_back();
         preferred_x = -1;
         consecutive = false;
-        changed();
+        changed(reveal_caret);
+        return true;
+    }
+    void history(bool redo) {
+        if (enabled()) history_impl(redo, true);
     }
     bool copy() {
         if (caret == anchor) return false;
@@ -811,6 +818,14 @@ Pos EditorView::selection_size() const {
 }
 void EditorView::undo() { impl_->history(false); }
 void EditorView::redo() { impl_->history(true); }
+bool EditorView::can_undo() const { return !impl_->past.empty(); }
+bool EditorView::can_redo() const { return !impl_->future.empty(); }
+void EditorView::apply_external_edit(std::uint64_t offset, std::uint64_t erase_length,
+                                     std::string_view inserted, bool coalesce) {
+    impl_->apply_edit_impl(offset, erase_length, inserted, coalesce, false);
+}
+bool EditorView::undo_external() { return impl_->history_impl(false, false); }
+bool EditorView::redo_external() { return impl_->history_impl(true, false); }
 void EditorView::cut() { impl_->cut(); }
 void EditorView::copy() { impl_->copy(); }
 void EditorView::paste() { impl_->paste(); }

@@ -4,21 +4,34 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.net.Uri;
 import android.webkit.*;
+import org.json.JSONException;
 import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 
 @SuppressLint("SetJavaScriptEnabled")
 final class PreviewPane extends WebView {
     private static final String PAGE = "file:///android_asset/preview/index.html";
-    private String script;
+
+    interface EditListener {
+        void onPreviewEdit(long byteOffset, long eraseBytes, String inserted, boolean coalesce);
+    }
+
+    private final EditListener listener;
+    private String pendingSource;
+    private Appearance pendingTheme;
+    private boolean pendingEditable;
     private boolean ready;
 
-    PreviewPane(Context context) {
+    PreviewPane(Context context, EditListener listener) {
         super(context);
+        this.listener = listener;
+        setFocusable(true);
+        setFocusableInTouchMode(true);
         getSettings().setJavaScriptEnabled(true);
         getSettings().setAllowContentAccess(false);
         getSettings().setAllowFileAccess(false);
         getSettings().setBlockNetworkLoads(true);
+        addJavascriptInterface(new HostBridge(), "slateHost");
         setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return !request.getUrl().toString().startsWith(PAGE + "#");
@@ -32,15 +45,59 @@ final class PreviewPane extends WebView {
             }
             @Override public void onPageFinished(WebView view, String url) {
                 ready = true;
-                if (script != null) evaluateJavascript(script, null);
+                if (pendingSource != null && pendingTheme != null) {
+                    String src = pendingSource;
+                    Appearance t = pendingTheme;
+                    boolean ed = pendingEditable;
+                    pendingSource = null;
+                    pendingTheme = null;
+                    render(src, t, ed);
+                }
             }
         });
         loadUrl(PAGE);
     }
 
-    void render(String source, Appearance theme) {
+    private final class HostBridge {
+        @JavascriptInterface
+        public void replace(long byteOffset, long eraseBytes, String inserted, boolean coalesce) {
+            if (inserted == null) return;
+            post(() -> {
+                if (listener != null) listener.onPreviewEdit(byteOffset, eraseBytes, inserted, coalesce);
+            });
+        }
+    }
+
+    void render(String source, Appearance theme, boolean editable) {
         setBackgroundColor(theme.background());
-        script = "window.slatePreview.render(" + JSONObject.quote(source) + "," + theme.json() + ",true)";
-        if (ready) evaluateJavascript(script, null);
+        if (!ready) {
+            pendingSource = source;
+            pendingTheme = theme;
+            pendingEditable = editable;
+            return;
+        }
+        pendingSource = null;
+        pendingTheme = null;
+        JSONObject options = theme.json();
+        try { options.put("editable", editable); }
+        catch (JSONException e) { throw new IllegalStateException(e); }
+        evaluateJavascript("window.slatePreview.render(" + JSONObject.quote(source) + "," + options + ",true)", null);
+    }
+
+    void restyle(Appearance theme, boolean editable) {
+        setBackgroundColor(theme.background());
+        if (!ready) {
+            pendingTheme = theme;
+            pendingEditable = editable;
+            return;
+        }
+        JSONObject options = theme.json();
+        try { options.put("editable", editable); }
+        catch (JSONException e) { throw new IllegalStateException(e); }
+        evaluateJavascript("window.slatePreview.render(null," + options + ",true)", null);
+    }
+
+    void commitEdit() {
+        if (ready) evaluateJavascript("window.slatePreview.commit()", null);
     }
 }

@@ -103,6 +103,10 @@ struct FilesSidebar: View {
                             if let branch {
                                 BranchRows(branch: branch, appearance: appearance, selectedPath: selected, depth: 1, select: select,
                                            create: { newFile(in: FileDestination(location: location, url: $0)) },
+                                           rename: { model.requestRename($0) },
+                                           quickRename: { access, nextName in
+                                               model.confirmRename(FileRename(access: access, tabID: nil), newName: nextName, workspace: workspace)
+                                           },
                                            delete: { model.requestDeletion($0) })
                             }
                             if let error = workspace.errors[location.id] { note(error) }
@@ -116,6 +120,14 @@ struct FilesSidebar: View {
                         }
                         OpenedFiles(history: model.history, appearance: appearance, select: selectTab, reveal: { tab in
                             showInFolder(model.history.folderHint(for: tab))
+                        }, rename: { tab in
+                            do { model.requestRename(try model.history.acquire(tab), tabID: tab.id) }
+                            catch { model.errorMessage = error.localizedDescription }
+                        }, quickRename: { tab, nextName in
+                            do {
+                                let access = try model.history.acquire(tab)
+                                model.confirmRename(FileRename(access: access, tabID: tab.id), newName: nextName, workspace: workspace)
+                            } catch { model.errorMessage = error.localizedDescription }
                         }, delete: { tab in
                             do { model.requestDeletion(try model.history.acquire(tab), tabID: tab.id) }
                             catch { model.errorMessage = error.localizedDescription }
@@ -135,6 +147,19 @@ struct FilesSidebar: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading).padding(hitPadding).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             .contextMenu {
+                                Button("Rename File…") {
+                                    do { model.requestRename(ScopedURL(row.url, parent: try workspace.access(for: row))) }
+                                    catch { model.errorMessage = error.localizedDescription }
+                                }
+                                if let altExt = alternateTextExtension(for: row.url.lastPathComponent) {
+                                    let nextName = filenameWithExtension(row.url.lastPathComponent, extension: altExt)
+                                    Button("Rename to \(altExt)") {
+                                        do {
+                                            let access = ScopedURL(row.url, parent: try workspace.access(for: row))
+                                            model.confirmRename(FileRename(access: access, tabID: nil), newName: nextName, workspace: workspace)
+                                        } catch { model.errorMessage = error.localizedDescription }
+                                    }
+                                }
                                 Button("Delete File…", role: .destructive) {
                                     do { model.requestDeletion(ScopedURL(row.url, parent: try workspace.access(for: row))) }
                                     catch { model.errorMessage = error.localizedDescription }
@@ -217,6 +242,8 @@ private struct BranchRows: View {
     let depth: Int
     let select: (FileRow, ScopedURL) -> Void
     let create: (URL) -> Void
+    let rename: (ScopedURL) -> Void
+    let quickRename: (ScopedURL, String) -> Void
     let delete: (ScopedURL) -> Void
 
     var body: some View {
@@ -229,7 +256,8 @@ private struct BranchRows: View {
                     }
                     .contextMenu { Button("New File…") { create(row.url) }.accessibilityIdentifier("folder-new-file") }
                     if let child {
-                        BranchRows(branch: child, appearance: appearance, selectedPath: selectedPath, depth: depth + 1, select: select, create: create, delete: delete)
+                        BranchRows(branch: child, appearance: appearance, selectedPath: selectedPath, depth: depth + 1,
+                                   select: select, create: create, rename: rename, quickRename: quickRename, delete: delete)
                     }
                 } else {
                     let selected = selectedPath == row.url.standardizedFileURL.path
@@ -247,7 +275,14 @@ private struct BranchRows: View {
                     .buttonStyle(.plain).accessibilityLabel(row.url.lastPathComponent)
                     .accessibilityIdentifier("tree-file-" + row.url.lastPathComponent)
                     .accessibilityAddTraits(selected ? .isSelected : [])
-                    .contextMenu { Button("Delete File…", role: .destructive) { delete(ScopedURL(row.url, parent: branch.access)) } }
+                    .contextMenu {
+                        Button("Rename File…") { rename(ScopedURL(row.url, parent: branch.access)) }
+                        if let altExt = alternateTextExtension(for: row.url.lastPathComponent) {
+                            let nextName = filenameWithExtension(row.url.lastPathComponent, extension: altExt)
+                            Button("Rename to \(altExt)") { quickRename(ScopedURL(row.url, parent: branch.access), nextName) }
+                        }
+                        Button("Delete File…", role: .destructive) { delete(ScopedURL(row.url, parent: branch.access)) }
+                    }
                 }
             }
             if branch.busy {
@@ -283,6 +318,8 @@ private struct OpenedFiles: View {
     let appearance: Appearance
     let select: (NavigationHistory.Tab) -> Void
     let reveal: (NavigationHistory.Tab) -> Void
+    let rename: (NavigationHistory.Tab) -> Void
+    let quickRename: (NavigationHistory.Tab, String) -> Void
     let delete: (NavigationHistory.Tab) -> Void
     @State private var expanded = false
     @State private var oldest = Int.max
@@ -313,6 +350,11 @@ private struct OpenedFiles: View {
                         .buttonStyle(.plain).accessibilityLabel("Show \(tab.name) in Folder").help("Show in Folder")
                     }
                     .contextMenu {
+                        Button("Rename File…") { rename(tab) }
+                        if let altExt = alternateTextExtension(for: tab.name) {
+                            let nextName = filenameWithExtension(tab.name, extension: altExt)
+                            Button("Rename to \(altExt)") { quickRename(tab, nextName) }
+                        }
                         Button("Show in Folder") { reveal(tab) }
                         Button("Delete File…", role: .destructive) { delete(tab) }
                     }

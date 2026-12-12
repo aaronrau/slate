@@ -168,6 +168,23 @@ final class EditorFile implements AutoCloseable {
         }
     }
 
+    void relocate(Context context, Uri newUri, String newName) throws IOException {
+        ContentResolver resolver = context.getContentResolver();
+        Metadata row = metadata(resolver, newUri);
+        FileStamp fileStamp = null;
+        try (ParcelFileDescriptor fd = resolver.openFileDescriptor(newUri, "r")) {
+            if (fd != null) {
+                fileStamp = stamp(fd);
+                // Android FUSE can invalidate the previous open descriptor after a rename;
+                // rebind the piece tree's backing file descriptor without copying any bytes.
+                if (backing == null && fileStamp != null) document.rebind(fd.getFd());
+            }
+        } catch (SecurityException | UnsupportedOperationException ignored) {}
+        uri = newUri;
+        name = row.name != null && !row.name.isEmpty() ? row.name : newName;
+        opened = new Revision(row, fileStamp);
+    }
+
     private static void transfer(InputStream input, OutputStream output) throws IOException {
         byte[] block = new byte[128 * 1024];
         int count;

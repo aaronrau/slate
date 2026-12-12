@@ -195,6 +195,15 @@ public final class FilesPaneTest extends ActivityInstrumentationTestCase2<MainAc
         });
         try { ws.create(nested, "notes.md"); fail("Existing file was accepted"); }
         catch (IOException expected) { assertTrue(expected.getMessage().contains("already exists")); }
+        // Rename notes.md -> notes.txt and back to notes.md via SAF ExternalStorageProvider.
+        Workspace.Renamed asTxt = Workspace.rename(activity, note, "notes.txt");
+        assertEquals("notes.txt", asTxt.name());
+        assertEquals("notes.txt", Workspace.info(activity.getContentResolver(), asTxt.uri()).name());
+        try { Workspace.rename(activity, asTxt.uri(), "entry.txt"); fail("Collision rename was accepted"); }
+        catch (IOException expected) { assertTrue(expected.getMessage().contains("already exists")); }
+        Workspace.Renamed backToMd = Workspace.rename(activity, asTxt.uri(), "notes.md");
+        assertEquals("notes.md", backToMd.name());
+        assertEquals("notes.md", Workspace.info(activity.getContentResolver(), note).name());
         for (String other : new String[]{"Makefile", ".env", "custom.abcxyz"}) {
             Workspace.Created created = ws.create(nested, other);
             assertEquals(other, Workspace.info(activity.getContentResolver(), created.uri()).name());

@@ -29,6 +29,12 @@ public:
     std::uint64_t selection_size() const;
     void undo();
     void redo();
+    bool can_undo() const;
+    bool can_redo() const;
+    void apply_external_edit(std::uint64_t offset, std::uint64_t erase_length,
+                             std::string_view inserted, bool coalesce = false);
+    bool undo_external();
+    bool redo_external();
     void cut();
     void copy();
     void paste();

@@ -107,6 +107,14 @@ struct SlateApp: App {
                     .disabled(model.busy)
                 #if os(macOS)
                 Divider()
+                Button("Rename File…") { if let file = model.file { model.requestRename(file, tabID: model.history.active) } }
+                    .disabled(model.file == nil || model.busy)
+                if let file = model.file, let altExt = alternateTextExtension(for: file.url.lastPathComponent) {
+                    let nextName = filenameWithExtension(file.url.lastPathComponent, extension: altExt)
+                    Button("Rename to \(altExt)") {
+                        model.confirmRename(FileRename(access: file, tabID: model.history.active), newName: nextName, workspace: workspace)
+                    }.disabled(model.busy)
+                }
                 Button("Show in Files") { if let file = model.file { reveal(file) } }
                     .keyboardShortcut("r", modifiers: [.command, .shift]).disabled(model.file == nil)
                 Button("Delete File…") { if let file = model.file { model.requestDeletion(file, tabID: model.history.active) } }

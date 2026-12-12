@@ -33,6 +33,10 @@ public:
     Document snapshot() const;
     // Constant-time identity check on the piece tree and its backing file.
     bool shares_content(const Document& snapshot) const;
+    // Update the tracked path after an in-place filesystem rename of the same inode.
+    void relocate(const std::filesystem::path& path);
+    // Rebind the backing provider descriptor after a rename (e.g. Android FUSE) while keeping edits intact.
+    void rebind_descriptor(int descriptor, const std::filesystem::path& display_name);
     void save(const std::filesystem::path& path);
 
 private:

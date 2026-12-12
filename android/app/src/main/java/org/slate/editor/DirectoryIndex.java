@@ -429,6 +429,45 @@ final class DirectoryIndex extends SQLiteOpenHelper {
         }
     }
 
+    void renamed(Uri oldUri, Uri newUri, Workspace.Info newInfo) {
+        List<String> oldParts = oldUri.getPathSegments();
+        int oldIdx = oldParts.indexOf("document");
+        List<String> newParts = newUri.getPathSegments();
+        int newIdx = newParts.indexOf("document");
+        if (oldIdx < 0 || oldIdx + 1 >= oldParts.size() || newIdx < 0 || newIdx + 1 >= newParts.size()) return;
+        String oldDoc = oldParts.get(oldIdx + 1);
+        String newDoc = newParts.get(newIdx + 1);
+        boolean external = Workspace.EXTERNAL.equals(oldUri.getAuthority());
+        String parent = external ? DocumentsContract.getDocumentId(Workspace.parentHint(context.getContentResolver(), oldUri)) : "";
+        String oldName = external && oldDoc.startsWith(childPrefix(parent)) ? oldDoc.substring(childPrefix(parent).length()) : "";
+        String newName = newInfo.name() != null ? newInfo.name() : newDoc;
+        String folded = newName.toLowerCase(Locale.ROOT);
+        synchronized (gate) {
+            SQLiteDatabase db = getWritableDatabase();
+            List<Key> affected = keys("done=0 OR parent=? OR id IN(SELECT folder FROM entries WHERE doc=?)", new String[]{parent, oldDoc});
+            for (Key key : affected) {
+                if (!Objects.equals(Uri.parse(key.tree).getAuthority(), oldUri.getAuthority())) continue;
+                Window w = state(db, key);
+                if (w == null || !w.complete || w.stale || active.containsKey(key)) { invalidate(key); continue; }
+                int pos;
+                try (Cursor c = db.rawQuery("SELECT pos FROM entries WHERE folder=? AND (doc=? OR (doc IS NULL AND name=?)) LIMIT 1",
+                    new String[]{Long.toString(w.id), oldDoc, oldName})) {
+                    if (!c.moveToFirst()) continue;
+                    pos = c.getInt(0);
+                }
+                boolean relative = external && newDoc.equals(childPrefix(key.parent) + newName);
+                int kind = Workspace.textCandidate(newName, newInfo.mime()) ? 2 : 0;
+                db.beginTransactionNonExclusive();
+                try {
+                    db.execSQL("UPDATE entries SET doc=?,name=?,folded=?,kind=? WHERE folder=? AND pos=?",
+                        new Object[]{relative ? null : newDoc, newName, newName.equals(folded) ? null : folded, kind, w.id, pos});
+                    rebuildBlock(db, w.id, pos);
+                    db.setTransactionSuccessful();
+                } finally { db.endTransaction(); }
+            }
+        }
+    }
+
     void deleteDocument(Uri uri) {
         List<String> parts = uri.getPathSegments();
         int i = parts.indexOf("document");
