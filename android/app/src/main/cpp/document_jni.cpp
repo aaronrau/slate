@@ -36,6 +36,11 @@ Java_org_slate_editor_NativeDocument_openFd(JNIEnv* env, jclass, jlong handle, j
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_slate_editor_NativeDocument_rebindFd(JNIEnv* env, jclass, jlong handle, jint fd) {
+    if (!slate_document_rebind_fd(doc(handle), fd, "Android document")) error(env, slate_document_error(doc(handle)));
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_slate_editor_NativeDocument_openFile(JNIEnv* env, jclass, jlong handle, jbyteArray path) {
     if (!slate_document_open(doc(handle), bytes(env, path).c_str())) error(env, slate_document_error(doc(handle)));
 }

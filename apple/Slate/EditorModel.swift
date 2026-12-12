@@ -6,7 +6,11 @@ final class EditorModel: ObservableObject {
     @Published private(set) var size: UInt64 = 0
     @Published private(set) var dirty = false
     @Published private(set) var file: ScopedURL?
-    @Published var preview = false
+    @Published var preview = false {
+        didSet {
+            if oldValue && !preview { syncPageTextFromDocument() }
+        }
+    }
     // A file opened while busy waits in pendingOpen. Resume it here, not from a view:
     // on a launch to open a file macOS can replace the window while a load is running.
     @Published private(set) var busy = false {
@@ -15,6 +19,7 @@ final class EditorModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var confirmDiscard = false
     @Published var deletion: FileDeletion?
+    @Published var renameTarget: FileRename?
     @Published var needsSaveAs = false
     @Published var exportFile: ExportFile?
     @Published private(set) var pageRevision = 0
@@ -24,6 +29,7 @@ final class EditorModel: ObservableObject {
     private var document = Document()
     private var revision: FileRevision?
     private var discardAction: (() -> Void)?
+    private var previewTextStale = false
     var selection = NSRange(location: 0, length: 0)
     var title: String { file?.url.lastPathComponent ?? "Untitled" }
     var markdown: Bool { ["md", "markdown", "mdown", "mkd"].contains(file?.url.pathExtension.lowercased() ?? "") }
@@ -54,8 +60,12 @@ final class EditorModel: ObservableObject {
 
     func rememberPosition() {
         guard file != nil else { return }
+        if preview {
+            history.remember(caret: page.start, preview: true)
+            return
+        }
         let prefix = (page.text as NSString).substring(to: min(selection.location, page.text.utf16.count))
-        history.remember(caret: page.start + UInt64(prefix.utf8.count), preview: preview)
+        history.remember(caret: page.start + UInt64(prefix.utf8.count), preview: false)
     }
 
     #if os(macOS)
@@ -98,6 +108,40 @@ final class EditorModel: ObservableObject {
                         self.load(file, previewMode: false)
                     } catch { self.errorMessage = error.localizedDescription }
                 }
+            }
+        }
+    }
+
+    func requestRename(_ access: ScopedURL, tabID: Int? = nil) {
+        guard !busy else { return }
+        renameTarget = FileRename(access: access, tabID: tabID)
+    }
+
+    func confirmRename(_ candidate: FileRename, newName: String, workspace: WorkspaceModel) {
+        guard !busy else { return }
+        renameTarget = nil
+        if newName == candidate.currentName { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try candidate.perform(newName: newName) }
+            DispatchQueue.main.async {
+                self.busy = false
+                do {
+                    let (moved, rev) = try result.get()
+                    let oldURL = candidate.access.url
+                    let current = self.file?.url.standardizedFileURL.path == oldURL.standardizedFileURL.path
+                    if current {
+                        try self.document.relocate(moved.url)
+                        self.file = moved
+                        self.revision = rev
+                        if self.preview && !self.markdown {
+                            self.preview = false
+                        }
+                    }
+                    let nextPreview = current ? self.preview : ["md", "markdown", "mdown", "mkd"].contains(moved.url.pathExtension.lowercased())
+                    workspace.applyRename(from: oldURL, to: moved.url)
+                    try self.history.rename(from: oldURL, to: moved, tabID: candidate.tabID, preview: nextPreview)
+                } catch { self.errorMessage = error.localizedDescription }
             }
         }
     }
@@ -236,9 +280,48 @@ final class EditorModel: ObservableObject {
         self.size = opened.size
         self.dirty = opened.dirty
         self.page = page
+        self.previewTextStale = false
         self.preview = markdown && page.isUTF8
         self.selection = NSRange(location: 0, length: 0)
         self.pageRevision += 1
+    }
+
+    func currentPreviewMarkdown() -> String {
+        if previewTextStale { syncPageTextFromDocument(bumpRevision: false) }
+        return page.text
+    }
+
+    func syncPageTextFromDocument(bumpRevision: Bool = true) {
+        guard previewTextStale else { return }
+        previewTextStale = false
+        do {
+            let bytes = try document.read(from: page.start, length: max(0, page.count))
+            let decoded = String(bytes: bytes, encoding: .utf8)
+            page = TextPage(start: page.start, count: bytes.count,
+                            text: decoded ?? String(decoding: bytes, as: UTF8.self),
+                            isUTF8: decoded != nil)
+            if bumpRevision { pageRevision += 1 }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func applyPreviewEdit(offset pageByteOffset: Int, erase: Int, text inserted: String, coalesce: Bool) {
+        guard !busy, page.isUTF8, pageByteOffset >= 0 else { return }
+        let absOffset = page.start + UInt64(pageByteOffset)
+        guard absOffset <= document.size else { return }
+        let removed = min(max(0, erase), Int(min(UInt64(Int.max), document.size - absOffset)))
+        let added = Array(inserted.utf8)
+        guard removed > 0 || !added.isEmpty else { return }
+        do {
+            try document.replace(at: absOffset, count: removed, with: added[...])
+            size = document.size
+            dirty = document.dirty
+            page.count = max(0, page.count + added.count - removed)
+            previewTextStale = true
+        } catch {
+            errorMessage = error.localizedDescription
+            previewTextStale = true
+            syncPageTextFromDocument(bumpRevision: true)
+        }
     }
 
     func edit(_ text: String, caret: NSRange, composing: Bool) {
@@ -267,6 +350,7 @@ final class EditorModel: ObservableObject {
         let start = target - min(target, preceding)
         do {
             page = try document.page(starting: start)
+            previewTextStale = false
             selection = page.selection(at: target, length: length)
             pageRevision += 1
         } catch { errorMessage = error.localizedDescription }
@@ -277,6 +361,7 @@ final class EditorModel: ObservableObject {
         let end = page.start
         do {
             page = try document.page(starting: end - min(end, UInt64(Document.pageSize)), ending: end)
+            previewTextStale = false
             selection = NSRange(location: 0, length: 0)
             pageRevision += 1
         } catch { errorMessage = error.localizedDescription }

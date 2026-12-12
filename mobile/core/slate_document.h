@@ -16,6 +16,8 @@ SlateDocument *slate_document_snapshot(const SlateDocument *document);
 void slate_document_free(SlateDocument *document);
 int slate_document_open(SlateDocument *document, const char *path);
 int slate_document_open_fd(SlateDocument *document, int fd, const char *display_name);
+int slate_document_relocate(SlateDocument *document, const char *path);
+int slate_document_rebind_fd(SlateDocument *document, int fd, const char *display_name);
 int slate_document_save(SlateDocument *document, const char *path);
 uint64_t slate_document_size(const SlateDocument *document);
 int slate_document_dirty(const SlateDocument *document);

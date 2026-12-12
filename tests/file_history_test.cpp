@@ -65,6 +65,19 @@ void exercise(const fs::path& database) {
         require(!h.current(), "last deleted visit survived");
         h.visit("/renamed");
         require(!h.previous() && h.current()->cursor == 0, "recreated file inherited deleted history");
+        h.visit("/notes.txt");
+        h.remember("/notes.txt", 42, false);
+        h.rename("/notes.txt", "/notes.md");
+        require(h.current()->path == "/notes.md" && h.current()->cursor == 42, "rename keeps active visit and cursor");
+        require(h.previous()->path == "/renamed" && !h.position("/notes.txt"), "rename updates history in place");
+        // Renaming over a previously visited stale path merges visits cleanly without duplicate tabs.
+        h.rename("/notes.md", "/renamed");
+        int renamed_tabs = 0;
+        for (const auto& t : h.nearby_tabs()) {
+            require(t.path != "/notes.md", "old renamed path remained in tabs");
+            if (t.path == "/renamed") ++renamed_tabs;
+        }
+        require(h.current()->path == "/renamed" && renamed_tabs == 1, "rename merges colliding target cleanly");
     }
 }
 

@@ -1,6 +1,7 @@
 #include "markdown_preview.hpp"
 #include "mermaid_renderer.hpp"
 #include "theme.hpp"
+#include "workspace.hpp"
 
 #include <fcntl.h>
 #include <fstream>
@@ -481,6 +482,88 @@ void exercise() {
     preview.show(doc.snapshot());
     wait(preview);
     check(rendered(view) == "Updated", "superseded snapshots cannot replace latest text");
+
+    // Interactive checklists and in-place block editing in Preview (including >5 GiB offsets).
+    Document interactive;
+    interactive.replace(0, 0, "# Notes\n\n- [ ] First task\n- [x] Second task\n\nPlain paragraph.\n");
+    preview.set_on_edit([&](std::uint64_t offset, std::uint64_t erase_len, std::string_view inserted, bool) {
+        interactive.replace(offset, erase_len, inserted);
+    });
+    preview.show(interactive.snapshot());
+    wait(preview);
+    auto* ibuf = gtk_text_view_get_buffer(view);
+    // Toggle first checkbox via Space key on the checkbox glyph (in-place without rebuilding buffer).
+    auto task1 = find(view, "☐");
+    gtk_text_buffer_place_cursor(ibuf, &task1);
+    auto* space = gdk_event_new(GDK_KEY_PRESS);
+    space->key.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(GTK_WIDGET(view))));
+    space->key.keyval = GDK_KEY_space;
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(view, "key-press-event", &space->key, &handled);
+    check(handled, "Space toggles task checkbox");
+    check(gtk_text_view_get_buffer(view) == ibuf, "toggling checkbox keeps existing buffer");
+    check(interactive.read(0, interactive.size()) == "# Notes\n\n- [x] First task\n- [x] Second task\n\nPlain paragraph.\n",
+          "toggling checkbox updates document byte directly");
+    // Toggle second checkbox back to unchecked.
+    auto task2 = find(view, "Second task");
+    gtk_text_iter_backward_chars(&task2, 3);
+    gtk_text_buffer_place_cursor(ibuf, &task2);
+    handled = FALSE;
+    g_signal_emit_by_name(view, "key-press-event", &space->key, &handled);
+    gdk_event_free(space);
+    check(handled, "Space unchecks second checkbox");
+    check(interactive.read(0, interactive.size()) == "# Notes\n\n- [x] First task\n- [ ] Second task\n\nPlain paragraph.\n",
+          "unchecking updates document byte directly");
+
+    // Inline block editing: press Return on Plain paragraph -> edit live -> Escape commits surgically.
+    auto para = find(view, "Plain paragraph.");
+    gtk_text_buffer_place_cursor(ibuf, &para);
+    auto* ret = gdk_event_new(GDK_KEY_PRESS);
+    ret->key.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(GTK_WIDGET(view))));
+    ret->key.keyval = GDK_KEY_Return;
+    handled = FALSE;
+    g_signal_emit_by_name(view, "key-press-event", &ret->key, &handled);
+    gdk_event_free(ret);
+    check(handled && preview.editing(), "Return opens inline block editor");
+    auto* inline_ed = GTK_TEXT_VIEW(named(preview.widget(), "markdown-inline-editor"));
+    check(inline_ed && gtk_text_view_get_editable(inline_ed), "inline editor is editable");
+    auto* ebuf = gtk_text_view_get_buffer(inline_ed);
+    gtk_text_buffer_set_text(ebuf, "Updated **bold** paragraph.\n\n- [ ] Added task", -1);
+    check(interactive.read(0, interactive.size()).find("Updated **bold** paragraph.\n\n- [ ] Added task") != std::string::npos,
+          "inline edits sync live into document");
+    preview.commit_edit();
+    check(!preview.editing(), "commit closes inline editor");
+    check(gtk_text_view_get_buffer(view) == ibuf, "surgical commit preserves preview buffer");
+    has_tag(view, "bold", "md-strong");
+    check(rendered(view).find("Added task") != std::string::npos, "newly added task rendered in place");
+    // Toggle the newly added task right away!
+    auto added = find(view, "Added task");
+    gtk_text_iter_backward_chars(&added, 3);
+    gtk_text_buffer_place_cursor(ibuf, &added);
+    auto* space2 = gdk_event_new(GDK_KEY_PRESS);
+    space2->key.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(GTK_WIDGET(view))));
+    space2->key.keyval = GDK_KEY_space;
+    handled = FALSE;
+    g_signal_emit_by_name(view, "key-press-event", &space2->key, &handled);
+    gdk_event_free(space2);
+    check(handled && interactive.read(0, interactive.size()).find("- [x] Added task") != std::string::npos,
+          "newly added task checkbox is immediately interactive");
+
+    // Workspace::rename_file tests (.txt <-> .md, collision protection, invalid names).
+    {
+        slate::Workspace ws(root);
+        auto txt = ws.create_file(root, "idea.txt");
+        auto md = ws.rename_file(txt, "idea.md");
+        check(md == root / "idea.md" && fs::exists(md) && !fs::exists(txt), "rename .txt to .md");
+        auto back = ws.rename_file(md, "idea.txt");
+        check(back == txt && fs::exists(txt) && !fs::exists(md), "rename .md back to .txt");
+        auto other = ws.create_file(root, "taken.md");
+        bool threw = false;
+        try { ws.rename_file(txt, "taken.md"); } catch (const std::exception&) { threw = true; }
+        check(threw && fs::exists(txt) && fs::exists(other), "rename refuses to overwrite existing file");
+    }
+
+    preview.set_on_edit({});
     preview.show(large.snapshot());
     gtk_widget_destroy(window);
     for (int i = 0; i < 40; ++i) { g_main_context_iteration(nullptr, FALSE); g_usleep(1000); }

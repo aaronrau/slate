@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -47,6 +48,29 @@ void exercise(const std::filesystem::path& dir) {
     auto target = dir / "edited.md";
     check(slate_document_save(doc.get(), target.c_str()) && !slate_document_dirty(doc.get()), "save provider edit");
     check(slate_document_open(doc.get(), target.c_str()) && slate_document_size(doc.get()) == 2, "reopen edited file");
+
+    // Verify relocate preserves unsaved edits across .md -> .txt rename and saves to the new path.
+    const uint8_t appended[] = {'!'};
+    check(slate_document_replace(doc.get(), 2, 0, appended, sizeof(appended)), "edit before relocate");
+    auto renamed = dir / "edited.txt";
+    std::filesystem::rename(target, renamed);
+    check(slate_document_relocate(doc.get(), renamed.c_str()), "relocate after rename");
+    check(slate_document_dirty(doc.get()), "relocate preserves dirty state");
+    check(slate_document_save(doc.get(), renamed.c_str()) && !slate_document_dirty(doc.get()), "save after relocate");
+    check(slate_document_open(doc.get(), renamed.c_str()) && slate_document_size(doc.get()) == 3, "verify relocated save");
+
+    // Verify rebind_fd preserves unsaved edits and allows saving back to the new provider fd.
+    const uint8_t more[] = {'?'};
+    check(slate_document_replace(doc.get(), 3, 0, more, sizeof(more)), "edit before rebind_fd");
+    auto back_md = dir / "edited_back.md";
+    std::filesystem::rename(renamed, back_md);
+    int new_fd = ::open(back_md.c_str(), O_RDONLY | O_CLOEXEC);
+    check(new_fd >= 0, "open renamed file for rebind_fd");
+    check(slate_document_rebind_fd(doc.get(), new_fd, "edited_back.md"), "rebind_fd after rename");
+    ::close(new_fd);
+    check(slate_document_dirty(doc.get()), "rebind_fd preserves dirty state");
+    check(slate_document_save(doc.get(), back_md.c_str()) && !slate_document_dirty(doc.get()), "save after rebind_fd");
+    check(slate_document_open(doc.get(), back_md.c_str()) && slate_document_size(doc.get()) == 4, "verify rebind_fd save");
 }
 }
 

@@ -20,6 +20,27 @@ p, ol, ul, dl, pre, blockquote, .table-scroll, .diagram { margin: .7em 0; }
 ol,ul { padding-inline-start: 1.6em; }
 li + li { margin-top: .2em; }
 li > p, li > ol, li > ul { margin: .2em 0; }
+li.task-item { list-style: none; margin-inline-start: -1.35em; }
+.task-box {
+  accent-color: var(--accent); cursor: pointer; vertical-align: middle;
+  width: 1.05em; height: 1.05em; margin: 0 .45em .12em 0;
+}
+@media (pointer: coarse) {
+  .task-box { width: 1.25em; height: 1.25em; margin: 0 .5em .1em 0; }
+}
+main.editable { min-height: calc(100vh - 3rem); }
+main.editable [data-src]:hover { outline: 1px dashed color-mix(in srgb, var(--border) 60%, transparent); outline-offset: 2px; border-radius: .2rem; }
+.inline-editor {
+  display: block; box-sizing: border-box; width: 100%; min-height: 2.2em;
+  margin: .35em 0; padding: .45em .6em; resize: none; overflow: hidden;
+  font: .95em/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, "Roboto Mono", monospace;
+  color: var(--text); background: var(--surface);
+  border: 1.5px solid var(--accent); border-radius: .3rem; outline: none;
+  tab-size: 4;
+}
+.inline-row-cell { padding: .2em; border: 1px solid var(--border); }
+.inline-row-cell > .inline-editor { margin: 0; }
+.inline-placeholder { color: var(--muted); font-style: italic; padding: .25em 0; cursor: text; }
 a { color: var(--accent); }
 blockquote { margin-inline: 0; padding-inline-start: 1em; border-inline-start: .2em solid var(--border); color: var(--muted); }
 hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }

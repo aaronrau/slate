@@ -33,6 +33,7 @@ public:
     void visit(const std::filesystem::path& path, std::int64_t existing_visit = 0,
                bool close_current_tab = false);
     void saved_as(const std::filesystem::path& path);
+    void rename(const std::filesystem::path& from, const std::filesystem::path& to);
     void forget(const std::filesystem::path& path);
 
 private:

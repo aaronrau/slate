@@ -434,6 +434,18 @@ final class WorkspaceModel: ObservableObject {
                      .sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
     }
 
+    func applyRename(from oldURL: URL, to newURL: URL) {
+        if let database {
+            let parent = oldURL.deletingLastPathComponent().path
+            queue.async { slate_directory_forget(database.path, parent) }
+        }
+        for branch in expanded.values {
+            branch.apply(oldURL, exists: false)
+            branch.apply(newURL, exists: true)
+        }
+        search()
+    }
+
     func applyChange(to file: URL, exists: Bool, destination: FileDestination? = nil) {
         if let destination {
             let location = destination.location

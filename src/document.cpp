@@ -193,6 +193,13 @@ public:
     }
 
     void refreshRevision() { original = inspect(fd_.get()); }
+    void refreshRelocated() {
+        const auto now = inspect(fd_.get());
+        if (!sameContentRevision(now, original)) {
+            throw std::runtime_error("File changed on disk. Reopen it before saving.");
+        }
+        original = now;
+    }
 
 private:
     struct Entry {
@@ -434,6 +441,26 @@ Document Document::snapshot() const { return Document(std::make_unique<State>(*s
 
 bool Document::shares_content(const Document& snapshot) const {
     return state_->root == snapshot.state_->root && state_->file == snapshot.state_->file;
+}
+
+void Document::relocate(const fs::path& path) {
+    const auto absolute = fs::absolute(path);
+    const auto physical = fs::canonical(absolute);
+    if (state_->file) state_->file->refreshRelocated();
+    state_->display_path = path;
+    state_->absolute_path = absolute;
+    state_->physical_path = physical;
+}
+
+void Document::rebind_descriptor(int descriptor, const fs::path& display_name) {
+    Descriptor copy(::fcntl(descriptor, F_DUPFD_CLOEXEC, 0));
+    if (copy.get() < 0) fail("Open file descriptor");
+    auto replacement = std::make_shared<File>(std::move(copy), FileOrigin::provider);
+    if (state_->file && replacement->original.length != state_->file->original.length) {
+        throw std::runtime_error("File changed on disk. Reopen it before saving.");
+    }
+    state_->file = std::move(replacement);
+    state_->display_path = display_name;
 }
 
 std::string Document::read(Offset offset, std::size_t count) const {

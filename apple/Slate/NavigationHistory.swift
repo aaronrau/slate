@@ -125,6 +125,15 @@ final class NavigationHistory: ObservableObject {
         hasLaterTabs = !store.tabs(from: (tabs.last?.id ?? -1) + 1, limit: 1).isEmpty
     }
 
+    func rename(from oldURL: URL, to newAccess: ScopedURL, tabID: Int?, preview: Bool) throws {
+        let updated = try store.rename(from: oldURL.standardizedFileURL.path, to: newAccess, tabID: tabID, preview: preview)
+        guard let updated else { return }
+        objectWillChange.send()
+        tabCount = store.tabCount
+        loadStrip(containing: active ?? updated)
+        updateArrows()
+    }
+
     func remove(_ file: FileDeletion) throws {
         let ids = try store.remove(path: file.access.url.standardizedFileURL.path, tabID: file.tabID, active: active, position: position)
         guard !ids.isEmpty else { return }

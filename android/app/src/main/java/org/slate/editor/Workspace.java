@@ -1,7 +1,10 @@
 package org.slate.editor;
 
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
+import android.os.Build;
+import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
 import android.database.Cursor;
 import android.net.Uri;
@@ -112,6 +115,120 @@ final class Workspace {
                 return "Use a file name without paths or control characters.";
         }
         return null;
+    }
+
+    static String withExtension(String filename, String ext) {
+        int dot = filename.lastIndexOf('.');
+        if (dot > 0) return filename.substring(0, dot) + ext;
+        return filename + ext;
+    }
+
+    static String alternateTextExtension(String filename) {
+        if (filename == null || filename.isEmpty()) return null;
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdown")) return ".txt";
+        int dot = filename.lastIndexOf('.');
+        if (lower.endsWith(".txt") || dot <= 0) return ".md";
+        return null;
+    }
+
+    record Renamed(Uri uri, String name, String mime) {}
+
+    private static boolean siblingExists(ContentResolver resolver, Uri target, String newName) throws IOException {
+        if (!DocumentsContract.isTreeUri(target)) return false;
+        String docId;
+        try { docId = DocumentsContract.getDocumentId(target); }
+        catch (IllegalArgumentException e) { return false; }
+        String parentId = null;
+        if (EXTERNAL.equals(target.getAuthority())) {
+            int colon = docId.indexOf(':'), slash = docId.lastIndexOf('/');
+            if (colon >= 0) parentId = docId.substring(0, slash > colon ? slash : colon + 1);
+        }
+        if (parentId != null) {
+            Uri candidate = DocumentsContract.buildDocumentUriUsingTree(target,
+                DirectoryIndex.childPrefix(parentId) + newName);
+            try { info(resolver, candidate); return true; }
+            catch (FileNotFoundException missing) { return false; }
+            catch (IllegalArgumentException ignored) { /* Fall through to child scan. */ }
+        }
+        if (parentId == null) {
+            try {
+                DocumentsContract.Path path = DocumentsContract.findDocumentPath(resolver, target);
+                if (path != null && path.getPath().size() >= 2)
+                    parentId = path.getPath().get(path.getPath().size() - 2);
+            } catch (Exception ignored) { return false; }
+        }
+        if (parentId == null) return false;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(target, parentId);
+        try (Cursor c = resolver.query(children, new String[]{Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (c == null) return false;
+            while (c.moveToNext()) if (newName.equals(c.getString(0))) return true;
+        } catch (RuntimeException ignored) {}
+        return false;
+    }
+
+    static Renamed rename(Context context, Uri target, String newName) throws IOException {
+        String problem = invalidName(newName);
+        if (problem != null) throw new IOException(problem);
+        ContentResolver resolver = context.getContentResolver();
+        if (DocumentsContract.isDocumentUri(context, target)) {
+            Info before = info(resolver, target);
+            if (Document.MIME_TYPE_DIR.equals(before.mime)) throw new IOException("Choose a file to rename.");
+            if (newName.equals(before.name)) return new Renamed(target, before.name, before.mime);
+            if ((before.flags & Document.FLAG_SUPPORTS_RENAME) == 0)
+                throw new IOException("This provider does not allow renaming this file.");
+            if (siblingExists(resolver, target, newName))
+                throw new IOException("A file or folder named “" + newName + "” already exists.");
+            Uri renamed;
+            try {
+                renamed = DocumentsContract.renameDocument(resolver, target, newName);
+            } catch (SecurityException denied) {
+                throw new IOException("Slate does not have permission to rename this file.", denied);
+            } catch (RuntimeException failed) {
+                String msg = failed.getMessage();
+                if (msg != null && msg.toLowerCase(Locale.ROOT).contains("exist"))
+                    throw new IOException("A file or folder named “" + newName + "” already exists.", failed);
+                throw new IOException("Could not rename this file.", failed);
+            }
+            if (renamed == null) throw new IOException("The provider could not rename this file.");
+            Info after;
+            try { after = info(resolver, renamed); }
+            catch (IOException | RuntimeException ignored) {
+                after = new Info(newName, before.mime, before.flags,
+                    new EditorFile.Metadata(newName, before.metadata.size(), before.metadata.modified()));
+            }
+            try { DirectoryIndex.get(context).renamed(target, renamed, after); }
+            catch (RuntimeException indexError) {
+                android.util.Log.w("Slate", "Could not update directory cache after rename", indexError);
+            }
+            return new Renamed(renamed, after.name == null ? newName : after.name, after.mime);
+        }
+        if ("media".equals(target.getAuthority()) && Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, newName);
+            int dot = newName.lastIndexOf('.');
+            String ext = dot > 0 && dot < newName.length() - 1
+                ? newName.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+            String mime = ext.equals("md") || ext.equals("markdown") || ext.equals("mdown")
+                ? "text/markdown"
+                : ext.equals("txt") ? "text/plain"
+                : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mime != null) values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            int updated;
+            try { updated = resolver.update(target, values, null, null); }
+            catch (SecurityException denied) {
+                throw new IOException("Slate does not have permission to rename this file.", denied);
+            } catch (RuntimeException failed) {
+                throw new IOException("Could not rename this file: " + failed.getMessage(), failed);
+            }
+            if (updated <= 0) throw new IOException("The provider did not rename this file.");
+            String actualName = newName;
+            try (Cursor c = resolver.query(target, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst() && !c.isNull(0)) actualName = c.getString(0);
+            } catch (RuntimeException ignored) {}
+            return new Renamed(target, actualName, mime);
+        }
+        throw new IOException("This provider does not support renaming this file in Slate.");
     }
 
     record Info(String name, String mime, int flags, EditorFile.Metadata metadata) {}

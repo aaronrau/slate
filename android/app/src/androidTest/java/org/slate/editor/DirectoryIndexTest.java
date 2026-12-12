@@ -116,6 +116,19 @@ public final class DirectoryIndexTest extends InstrumentationTestCase {
             assertEquals(source.name(LARGE-1),matches.entries().get(0).name());
             assertEquals(1,source.queries.get());
             assertEquals(0,source.opens.get());
+            // O(1) in-place rename inside a 178k-entry indexed directory without re-enumerating.
+            Uri oldDoc = DocumentsContract.buildDocumentUriUsingTree(TREE, ROOT + "/" + source.name(LARGE-1));
+            String renamedName = "one needle Σ take.md";
+            Uri newDoc = DocumentsContract.buildDocumentUriUsingTree(TREE, ROOT + "/" + renamedName);
+            index.renamed(oldDoc, newDoc, new Workspace.Info(renamedName, "text/markdown", 0,
+                new EditorFile.Metadata(renamedName, 0L, 0L)));
+            Workspace.Results renamedMatches = Workspace.find(resolver, Collections.singletonList(new Workspace.Scope(ws, "Audio")),
+                Collections.emptyList(), "take.md", false, cancel, null);
+            assertEquals(1, renamedMatches.entries().size());
+            assertEquals(renamedName, renamedMatches.entries().get(0).name());
+            assertEquals(1, source.queries.get());
+            index.renamed(newDoc, oldDoc, new Workspace.Info(source.name(LARGE-1), "text/plain", 0,
+                new EditorFile.Metadata(source.name(LARGE-1), 0L, 0L)));
             android.util.Log.i("SlateIndexTest","rows="+LARGE+" first_ms="+first+" build_ms="+build+" warm_ms="+warm+
                 " name_ms="+search+" file_bytes="+bytes+" provider_queries="+source.queries.get());
             source.audio = true;

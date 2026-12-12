@@ -360,7 +360,7 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(theme.surface());
         getWindow().setNavigationBarColor(theme.surface());
         updateTabs();
-        if (preview != null) preview.render(pageText, theme);
+        if (preview != null) preview.restyle(theme, readable);
     }
 
     private boolean markdown() {
@@ -410,10 +410,10 @@ public final class MainActivity extends Activity {
                     ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(editor.getWindowToken(), 0);
                     editor.setVisibility(View.GONE);
                     editor.setText("");
-                    preview = new PreviewPane(this);
+                    preview = new PreviewPane(this, this::applyPreviewEdit);
                     body.addView(preview, -1, -1);
                 }
-                preview.render(text, theme);
+                preview.render(text, theme, readable);
             } else {
                 removePreview();
                 editor.setVisibility(View.VISIBLE);
@@ -514,9 +514,35 @@ public final class MainActivity extends Activity {
     }
 
     private void togglePreview() {
+        if (previewing && preview != null) preview.commitEdit();
         long offset = caret();
         previewing = !previewing;
         showPage(offset, 0);
+    }
+
+    private void applyPreviewEdit(long pageByteOffset, long eraseBytes, String inserted, boolean coalesce) {
+        if (busy || !previewing || !readable || pageByteOffset < 0) return;
+        long offset = start + pageByteOffset;
+        long size = file.document.size();
+        if (offset > size) return;
+        long removed = Math.min(Math.max(0, eraseBytes), size - offset);
+        byte[] added = inserted.getBytes(UTF_8);
+        if (removed == 0 && added.length == 0) return;
+        try {
+            byte[] erased = removed > 0 && removed <= HISTORY_BYTES
+                ? file.document.read(offset, (int)removed) : new byte[0];
+            file.document.replace(offset, removed, added);
+            ++editVersion;
+            record(offset, removed, erased, added, coalesce);
+            file.dirty = true;
+            end += added.length - removed;
+            // Avoid copying a full 128 KiB String on every preview keystroke; re-read lazily only if repainted.
+            pageText = null;
+            refresh();
+        } catch (Exception ex) {
+            error(ex);
+            showPage(start, 0);
+        }
     }
 
     private void applyText(String updated, int begin, int oldCount, int newCount) {
@@ -542,7 +568,7 @@ public final class MainActivity extends Activity {
             if (global && removed < HISTORY_BYTES) erased = file.document.read(0, (int)removed);
             file.document.replace(offset, removed, added);
             ++editVersion;
-            record(offset, removed, erased, added);
+            record(offset, removed, erased, added, false);
             file.dirty = true;
             end += added.length - removed;
             pageText = updated;
@@ -556,9 +582,23 @@ public final class MainActivity extends Activity {
         } catch (Exception ex) { error(ex); showPage(offset, 0); }
     }
 
-    private void record(long offset, long removed, byte[] before, byte[] after) {
+    private void record(long offset, long removed, byte[] before, byte[] after, boolean coalesce) {
         redo.clear();
         if (removed + after.length + 64 > HISTORY_BYTES) { undo.clear(); undoBytes = 0; return; }
+        if (coalesce && removed == 0 && before.length == 0 && !undo.isEmpty()) {
+            Change last = undo.getLast();
+            if (last.before.length == 0 && offset == last.offset + last.after.length
+                && last.after.length + after.length <= 4096) {
+                byte[] merged = Arrays.copyOf(last.after, last.after.length + after.length);
+                System.arraycopy(after, 0, merged, last.after.length, after.length);
+                undo.removeLast();
+                Change combined = new Change(last.offset, last.before, merged);
+                undoBytes += after.length;
+                undo.add(combined);
+                while (undoBytes > HISTORY_BYTES) undoBytes -= undo.removeFirst().cost();
+                return;
+            }
+        }
         Change edit = new Change(offset, before, after);
         while (undoBytes + edit.cost() > HISTORY_BYTES) undoBytes -= undo.removeFirst().cost();
         undo.add(edit);
@@ -578,7 +618,7 @@ public final class MainActivity extends Activity {
             (backwards ? redo : undo).add(edit);
             undoBytes += backwards ? -edit.cost() : edit.cost();
             file.dirty = true;
-            previewing = false;
+            if (!markdown()) previewing = false;
             showPage(edit.offset + insert.length, 0);
         } catch (Exception e) { error(e); }
     }
@@ -627,6 +667,12 @@ public final class MainActivity extends Activity {
         item(menu, "New file…", true, workspace::newFile);
         item(menu, "New untitled document", true, () -> leave(this::newFile));
         if (file.uri != null) {
+            item(menu, "Rename file…", true, () -> promptRename(file.uri, file.name));
+            String altExt = Workspace.alternateTextExtension(file.name);
+            if (altExt != null) {
+                String nextName = Workspace.withExtension(file.name, altExt);
+                item(menu, "Rename to " + altExt, true, () -> renameFile(file.uri, file.name, nextName));
+            }
             item(menu, "Show in folder…", true, () -> workspace.showFolder(file.uri));
             item(menu, "Delete file…", true, () -> deleteFile(file.uri, file.name));
         }
@@ -732,6 +778,91 @@ public final class MainActivity extends Activity {
                 });
             });
         });
+    }
+
+    void promptRename(Uri target, String currentName) {
+        if (busy || target == null) return;
+        AlertDialog.Builder builder = dialog();
+        Context ctx = builder.getContext();
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText input = new EditText(ctx);
+        input.setSingleLine();
+        input.setText(currentName);
+        input.setContentDescription("Rename file name");
+        int dot = currentName.lastIndexOf('.');
+        input.setSelection(0, dot > 0 ? dot : currentName.length());
+        box.addView(input, -1, -2);
+        LinearLayout quick = new LinearLayout(ctx);
+        quick.setGravity(Gravity.CENTER_VERTICAL);
+        TextView hint = new TextView(ctx);
+        hint.setText("Extension:");
+        hint.setTextColor(theme.muted());
+        quick.addView(hint, -2, -2);
+        for (String ext : new String[]{".md", ".txt"}) {
+            Button b = new Button(ctx, null, android.R.attr.borderlessButtonStyle);
+            b.setText(ext);
+            b.setAllCaps(false);
+            b.setTextColor(theme.accent());
+            b.setMinWidth(dp(48)); b.setMinimumWidth(dp(48));
+            b.setContentDescription("Set extension " + ext);
+            b.setOnClickListener(v -> {
+                String val = input.getText().toString();
+                if (val.isEmpty()) return;
+                String updated = Workspace.withExtension(val, ext);
+                input.setText(updated);
+                input.setSelection(updated.length());
+            });
+            quick.addView(b, -2, dp(42));
+        }
+        box.addView(quick, -1, -2);
+        AlertDialog prompt = builder.setTitle("Rename file").setView(box)
+            .setPositiveButton("Rename", null).setNegativeButton("Cancel", null).create();
+        prompt.setOnShowListener(d -> prompt.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String nextName = input.getText().toString();
+            String issue = Workspace.invalidName(nextName);
+            if (issue != null) { input.setError(issue); return; }
+            prompt.dismiss();
+            renameFile(target, currentName, nextName);
+        }));
+        prompt.show();
+    }
+
+    void renameFile(Uri target, String currentName, String newName) {
+        if (busy || target == null || newName.equals(currentName)) return;
+        boolean active = file.uri != null && Workspace.documentKey(file.uri).equals(Workspace.documentKey(target));
+        boolean wasMarkdown = active && markdown(), wasHtml = active && html();
+        runIO("Renaming file…", () -> {
+            Workspace.Renamed renamed = Workspace.rename(this, target, newName);
+            if (active) file.relocate(this, renamed.uri(), renamed.name());
+            boolean nextPreview = active ? (previewing && isMarkdownOrHtml(renamed.name())) : isMarkdownName(renamed.name());
+            try { navigation.rename(target, renamed.uri(), renamed.name(), nextPreview); }
+            catch (RuntimeException err) { android.util.Log.w("Slate", "Could not update history after rename", err); }
+            return renamed;
+        }, renamed -> {
+            if (active) {
+                if (previewing && !previewable()) {
+                    previewing = false;
+                    showPage(start, 0);
+                } else if (previewing && (wasMarkdown != markdown() || wasHtml != html())) {
+                    showPage(start, 0);
+                }
+            }
+            workspace.renamed(target, renamed.uri(), renamed.name());
+            updateTabs();
+            refresh();
+            toast("Renamed to " + renamed.name());
+        });
+    }
+
+    private static boolean isMarkdownName(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        return n.endsWith(".md") || n.endsWith(".markdown") || n.endsWith(".mdown");
+    }
+
+    private static boolean isMarkdownOrHtml(String name) {
+        return isMarkdownName(name) || HtmlPreviewPane.isHtml(name);
     }
 
     void deleteFile(Uri target, String name) {

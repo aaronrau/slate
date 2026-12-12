@@ -33,6 +33,10 @@ final class Document {
         guard slate_document_open(handle, url.path) != 0 else { throw failure }
     }
 
+    func relocate(_ url: URL) throws {
+        guard slate_document_relocate(handle, url.path) != 0 else { throw failure }
+    }
+
     func save(_ url: URL) throws {
         guard slate_document_save(handle, url.path) != 0 else { throw failure }
     }
@@ -211,6 +215,82 @@ struct FileDeletion: Identifiable {
             // after the checks above. Notify File Provider through coordination.
             guard unlink(url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
+    }
+}
+
+func filenameWithExtension(_ filename: String, extension ext: String) -> String {
+    if let dot = filename.lastIndex(of: "."), dot > filename.startIndex {
+        return String(filename[..<dot]) + ext
+    }
+    return filename + ext
+}
+
+func alternateTextExtension(for filename: String) -> String? {
+    guard !filename.isEmpty else { return nil }
+    let lower = filename.lowercased()
+    if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".mdown") || lower.hasSuffix(".mkd") {
+        return ".txt"
+    }
+    if lower.hasSuffix(".txt") { return ".md" }
+    if let dot = filename.lastIndex(of: "."), dot > filename.startIndex { return nil }
+    return ".md"
+}
+
+struct FileRename: Identifiable {
+    let id = UUID()
+    let access: ScopedURL
+    let tabID: Int?
+    var currentName: String { access.url.lastPathComponent }
+
+    static func validateName(_ name: String) throws {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
+              name.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw EditorFailure("Enter a single file name without slashes or control characters.")
+        }
+    }
+
+    func perform(newName: String) throws -> (ScopedURL, FileRevision) {
+        try Self.validateName(newName)
+        if newName == currentName {
+            return (access, try FileRevision(access.url))
+        }
+        let destination = access.url.deletingLastPathComponent().appendingPathComponent(newName, isDirectory: false)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var outcome: Result<(ScopedURL, FileRevision), Error>?
+        coordinator.coordinate(writingItemAt: access.url, options: .forMoving,
+                               writingItemAt: destination, options: .forReplacing,
+                               error: &coordinationError) { sourceURL, destURL in
+            outcome = Result {
+                var info = stat()
+                guard lstat(sourceURL.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard (info.st_mode & S_IFMT) == S_IFREG else { throw EditorFailure("Choose a regular file to rename.") }
+                if renamex_np(sourceURL.path, destURL.path, UInt32(RENAME_EXCL)) != 0 {
+                    let err = errno
+                    if err == EEXIST {
+                        throw EditorFailure("A file or folder named “\(newName)” already exists.")
+                    }
+                    if err == ENOTSUP || err == EINVAL {
+                        var existing = stat()
+                        if lstat(destURL.path, &existing) == 0 {
+                            throw EditorFailure("A file or folder named “\(newName)” already exists.")
+                        }
+                        guard Darwin.rename(sourceURL.path, destURL.path) == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    } else {
+                        throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+                    }
+                }
+                coordinator.item(at: sourceURL, didMoveTo: destURL)
+                let moved = ScopedURL(destURL, parent: access.parent)
+                return (moved, try FileRevision(destURL))
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let outcome else { throw EditorFailure("The file provider did not complete the rename.") }
+        return try outcome.get()
     }
 }
 

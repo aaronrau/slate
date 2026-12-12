@@ -165,6 +165,41 @@ final class HistoryStore {
         }
     }
 
+    func rename(from oldPath: String, to file: ScopedURL, tabID: Int?, preview: Bool) throws -> Int? {
+        let newPath = file.url.standardizedFileURL.path
+        let existingID: Int? = statement("SELECT id FROM tabs WHERE path=? OR id=? ORDER BY id LIMIT 1") { stmt in
+            bind(oldPath, to: stmt, at: 1)
+            sqlite3_bind_int64(stmt, 2, Int64(tabID ?? -1))
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return Int(sqlite3_column_int64(stmt, 0))
+        }
+        guard let id = existingID else { return nil }
+        let data = try JSONEncoder().encode(file.reference)
+        guard run("BEGIN IMMEDIATE") else { throw failure }
+        if let colliding = self.tabID(path: newPath), colliding != id {
+            guard run("UPDATE visits SET tab=\(id) WHERE tab=\(colliding)"),
+                  run("DELETE FROM tabs WHERE id=\(colliding)"),
+                  run("DELETE FROM unavailable WHERE id=\(colliding)") else {
+                let error = failure
+                run("ROLLBACK")
+                throw error
+            }
+        }
+        let updated = statement("UPDATE tabs SET file=?, path=?, preview=? WHERE id=?") { stmt -> Bool? in
+            _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), transient) }
+            bind(newPath, to: stmt, at: 2)
+            sqlite3_bind_int(stmt, 3, preview ? 1 : 0)
+            sqlite3_bind_int64(stmt, 4, Int64(id))
+            return sqlite3_step(stmt) == SQLITE_DONE
+        }
+        guard updated == true, run("DELETE FROM unavailable WHERE id=\(id)"), run("COMMIT") else {
+            let error = failure
+            run("ROLLBACK")
+            throw error
+        }
+        return id
+    }
+
     // Preserve stable tab IDs and visit positions. Both deletions use indexes.
     func remove(path: String, tabID: Int?, active: Int?, position: Int) throws -> Set<Int> {
         let ids: Set<Int> = statement("SELECT id FROM tabs WHERE path=? OR id=?") { stmt in

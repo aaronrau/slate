@@ -149,6 +149,43 @@ void FileHistory::saved_as(const std::filesystem::path& path) {
     change(path, 0, true, true);
 }
 
+void FileHistory::rename(const std::filesystem::path& from, const std::filesystem::path& to) {
+    if (from == to) return;
+    exec(db_, "BEGIN");
+    try {
+        Statement lookup(db_, "SELECT id FROM files WHERE path=?");
+        lookup.path(1, from);
+        if (lookup.step()) {
+            const auto from_id = lookup.integer(0);
+            Statement existing(db_, "SELECT id FROM files WHERE path=?");
+            existing.path(1, to);
+            if (existing.step()) {
+                const auto to_id = existing.integer(0);
+                if (to_id != from_id) {
+                    Statement drop_tab(db_, "DELETE FROM tabs WHERE file=?");
+                    drop_tab.number(1, to_id);
+                    drop_tab.step();
+                    Statement move_visits(db_, "UPDATE visits SET file=? WHERE file=?");
+                    move_visits.number(1, from_id);
+                    move_visits.number(2, to_id);
+                    move_visits.step();
+                    Statement drop_file(db_, "DELETE FROM files WHERE id=?");
+                    drop_file.number(1, to_id);
+                    drop_file.step();
+                }
+            }
+            Statement update(db_, "UPDATE files SET path=? WHERE id=?");
+            update.path(1, to);
+            update.number(2, from_id);
+            update.step();
+        }
+        exec(db_, "COMMIT");
+    } catch (...) {
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+}
+
 void FileHistory::forget(const std::filesystem::path& path) {
     exec(db_, "BEGIN");
     try {

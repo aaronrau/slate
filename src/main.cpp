@@ -99,6 +99,20 @@ const char* syntax_label(const fs::path& path, FileKind kind) {
     }
 }
 
+std::string with_extension(const std::string& filename, const char* ext) {
+    const auto dot = filename.rfind('.');
+    if (dot != std::string::npos && dot > 0) return filename.substr(0, dot) + ext;
+    return filename + ext;
+}
+
+const char* alternate_text_extension(const fs::path& path) {
+    if (path.empty()) return nullptr;
+    const auto ext = lower_extension(path);
+    if (ext == ".md" || ext == ".markdown") return ".txt";
+    if (ext == ".txt" || ext.empty()) return ".md";
+    return nullptr;
+}
+
 fs::path history_database(const fs::path& workspace) {
     fs::path directory = fs::path(g_get_user_data_dir()) / "slate" / "history";
     if (g_mkdir_with_parents(directory.c_str(), 0700) != 0) return {};
@@ -131,6 +145,8 @@ class Window {
     GtkWidget* preview_button_ = nullptr;
     GtkWidget* preview_item_ = nullptr;
     GtkWidget* sidebar_item_ = nullptr;
+    GtkWidget* rename_item_ = nullptr;
+    GtkWidget* switch_ext_item_ = nullptr;
     std::array<GtkWidget*, static_cast<size_t>(Edit::count)> edit_items_{};
     struct TabButton {
         GtkWidget* button = nullptr;
@@ -252,6 +268,15 @@ class Window {
         gtk_label_set_text(GTK_LABEL(syntax_), syntax_label(file, kind));
         gtk_widget_set_visible(modes_, toggleable);
         gtk_widget_set_sensitive(preview_item_, toggleable);
+        gtk_widget_set_sensitive(rename_item_, !file.empty() && !saving_);
+        if (const char* alt_ext = alternate_text_extension(file)) {
+            const std::string label_text = std::string("Rename to ") + alt_ext;
+            gtk_menu_item_set_label(GTK_MENU_ITEM(switch_ext_item_), label_text.c_str());
+            gtk_widget_set_sensitive(switch_ext_item_, !saving_);
+            gtk_widget_show(switch_ext_item_);
+        } else {
+            gtk_widget_hide(switch_ext_item_);
+        }
 #ifdef SLATE_HAVE_HTML_PREVIEW
         gtk_widget_set_visible(reload_html_item_, kind == FileKind::html);
 #endif
@@ -311,6 +336,11 @@ class Window {
                 preview_->set_palette(appearance_.palette());
                 preview_->set_open_link([this](const fs::path& path, const std::string& anchor) {
                     run([&] { open_file(path, 0, 0, false, anchor); });
+                });
+                preview_->set_on_edit([this](std::uint64_t offset, std::uint64_t erase_length,
+                                             std::string_view inserted, bool coalesce) {
+                    if (saving_) return;
+                    run([&] { editor_.apply_external_edit(offset, erase_length, inserted, coalesce); });
                 });
                 gtk_stack_add_named(GTK_STACK(stack_), preview_->widget(), "preview");
                 gtk_widget_show_all(preview_->widget());
@@ -550,6 +580,77 @@ class Window {
         });
     }
 
+    void perform_rename(const fs::path& file, const std::string& new_name) {
+        if (saving_ || file.empty()) return;
+        const auto open = document_.path();
+        std::error_code ec;
+        const bool same_file = file == open || (!open.empty() && fs::equivalent(file, open, ec));
+        const auto renamed = workspace_.rename_file(file, new_name);
+        if (renamed == file) return;
+        history_.rename(file, renamed);
+        if (same_file && file == open) {
+            const auto old_kind = file_kind(open);
+            document_.relocate(renamed);
+            const auto new_kind = file_kind(renamed);
+            update_file();
+            gtk_widget_queue_draw(editor_.widget());
+            if (in_preview()) {
+                if (!has_preview(new_kind)) set_view(false, true);
+                else if (old_kind != new_kind) set_view(true, true);
+            } else if (old_kind == FileKind::image && new_kind != FileKind::image) {
+                set_view(has_preview(new_kind), true);
+            }
+        } else {
+            update_file();
+        }
+    }
+
+    void rename_workspace_file(const fs::path& file) {
+        if (saving_ || file.empty()) return;
+        auto* dialog = gtk_dialog_new_with_buttons("Rename File", GTK_WINDOW(win_), GTK_DIALOG_MODAL,
+            "_Cancel", GTK_RESPONSE_CANCEL, "_Rename", GTK_RESPONSE_ACCEPT, nullptr);
+        gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+        auto* box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+        gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+        gtk_box_set_spacing(GTK_BOX(box), 8);
+        auto* location = label(("Rename in " + display_name(file.parent_path())).c_str());
+        gtk_label_set_ellipsize(GTK_LABEL(location), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_max_width_chars(GTK_LABEL(location), 54);
+        gtk_label_set_xalign(GTK_LABEL(location), 0);
+        gtk_box_pack_start(GTK_BOX(box), location, FALSE, FALSE, 0);
+        auto* entry = gtk_entry_new();
+        const auto current_name = file.filename().string();
+        gtk_entry_set_text(GTK_ENTRY(entry), current_name.c_str());
+        atk_object_set_name(gtk_widget_get_accessible(entry), "File name");
+        gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+        gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 0);
+        auto* ext_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_box_pack_start(GTK_BOX(ext_row), label("Extension:"), FALSE, FALSE, 0);
+        for (const char* ext : {".md", ".txt"}) {
+            auto* button = gtk_button_new_with_label(ext);
+            gtk_box_pack_start(GTK_BOX(ext_row), button, FALSE, FALSE, 0);
+            connect_action(button, "clicked", [entry, ext] {
+                const std::string text = gtk_entry_get_text(GTK_ENTRY(entry));
+                if (text.empty()) return;
+                const auto updated = with_extension(text, ext);
+                gtk_entry_set_text(GTK_ENTRY(entry), updated.c_str());
+                gtk_widget_grab_focus(entry);
+                gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+            });
+        }
+        gtk_box_pack_start(GTK_BOX(box), ext_row, FALSE, FALSE, 0);
+        gtk_widget_show_all(box);
+        gtk_widget_grab_focus(entry);
+        const auto dot = current_name.rfind('.');
+        const int stem_chars = dot != std::string::npos && dot > 0
+            ? static_cast<int>(g_utf8_strlen(current_name.c_str(), static_cast<gssize>(dot))) : -1;
+        gtk_editable_select_region(GTK_EDITABLE(entry), 0, stem_chars);
+        const bool accepted = gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT;
+        const std::string next_name = gtk_entry_get_text(GTK_ENTRY(entry));
+        gtk_widget_destroy(dialog);
+        if (accepted) perform_rename(file, next_name);
+    }
+
     void delete_workspace_file(const fs::path& file) {
         if (saving_) return;
         const auto open = document_.path();
@@ -627,7 +728,16 @@ class Window {
             default: break;
             }
         } else if (GTK_IS_TEXT_VIEW(focus)) {
+            const bool editable = gtk_text_view_get_editable(GTK_TEXT_VIEW(focus));
+            const bool in_md_preview = preview_ && gtk_widget_is_ancestor(focus, preview_->widget()) && !saving_;
+            if ((command == Edit::undo || command == Edit::redo) && in_md_preview) {
+                const bool applied = command == Edit::undo ? editor_.undo_external() : editor_.redo_external();
+                if (applied) preview_->show(document_.snapshot(), editor_.cursor());
+                return;
+            }
+            if (command == Edit::cut && editable) g_signal_emit_by_name(focus, "cut-clipboard");
             if (command == Edit::copy) g_signal_emit_by_name(focus, "copy-clipboard");
+            if (command == Edit::paste && editable) g_signal_emit_by_name(focus, "paste-clipboard");
             if (command == Edit::select_all) g_signal_emit_by_name(focus, "select-all", TRUE);
         } else if (csv_preview_ && gtk_widget_is_ancestor(focus, csv_preview_->widget())) {
             if (command == Edit::copy) csv_preview_->copy();
@@ -643,17 +753,20 @@ class Window {
     void update_edit_items(GtkWidget* focus) {
         bool source = focus && gtk_widget_is_ancestor(focus, editor_.widget()) && !saving_;
         bool entry = focus && GTK_IS_EDITABLE(focus);
+        bool text_view = focus && GTK_IS_TEXT_VIEW(focus);
+        bool editable_text = text_view && gtk_text_view_get_editable(GTK_TEXT_VIEW(focus)) && !saving_;
+        bool md_preview = focus && preview_ && gtk_widget_is_ancestor(focus, preview_->widget()) && !saving_;
         bool csv = focus && csv_preview_ && gtk_widget_is_ancestor(focus, csv_preview_->widget());
-        bool readable = source || entry || csv || (focus && GTK_IS_TEXT_VIEW(focus));
+        bool readable = source || entry || csv || text_view;
 #ifdef SLATE_HAVE_HTML_PREVIEW
         readable = readable || is_html_preview(focus);
 #endif
-        bool writable = source || (entry && gtk_editable_get_editable(GTK_EDITABLE(focus)));
+        bool writable = source || editable_text || (entry && gtk_editable_get_editable(GTK_EDITABLE(focus)));
         auto enable = [&](Edit which, bool enabled) {
             gtk_widget_set_sensitive(edit_items_[static_cast<size_t>(which)], enabled);
         };
-        enable(Edit::undo, source);
-        enable(Edit::redo, source);
+        enable(Edit::undo, source || md_preview);
+        enable(Edit::redo, source || md_preview);
         enable(Edit::cut, writable);
         enable(Edit::paste, writable);
         enable(Edit::copy, readable);
@@ -714,6 +827,15 @@ class Window {
         gtk_menu_shell_append(GTK_MENU_SHELL(file), gtk_separator_menu_item_new());
         menu_item(file, "_Save", "<Primary>s", [this] { save(false); });
         menu_item(file, "Save _As…", "<Primary><Shift>s", [this] { save(true); });
+        rename_item_ = menu_item(file, "_Rename File…", "F2", [this] {
+            if (!document_.path().empty()) rename_workspace_file(document_.path());
+        });
+        switch_ext_item_ = menu_item(file, "Rename to .md", nullptr, [this] {
+            const auto path = document_.path();
+            if (const char* ext = alternate_text_extension(path))
+                perform_rename(path, with_extension(path.filename().string(), ext));
+        });
+        gtk_widget_set_no_show_all(switch_ext_item_, TRUE);
         gtk_menu_shell_append(GTK_MENU_SHELL(file), gtk_separator_menu_item_new());
         menu_item(file, "Close _Tab", "<Primary>F4", [this] { close_tab(); });
         menu_item(file, "_Close Window", "<Primary>w", [this] { request_close(); });
@@ -879,6 +1001,12 @@ public:
         workspace_.on_new_file = [this](const fs::path& folder) {
             run([&] { new_workspace_file(folder); });
         };
+        workspace_.on_rename_file = [this](const fs::path& file) {
+            run([&] { rename_workspace_file(file); });
+        };
+        workspace_.on_quick_rename_file = [this](const fs::path& file, const std::string& next_name) {
+            run([&] { perform_rename(file, next_name); });
+        };
         workspace_.on_delete_file = [this](const fs::path& file) {
             run([&] { delete_workspace_file(file); });
         };
@@ -912,6 +1040,8 @@ public:
         cancel_html_preview_idle();
 #endif
         editor_.on_change = {}; editor_.on_error = {}; workspace_.on_open = {};
+        workspace_.on_new_file = {}; workspace_.on_rename_file = {};
+        workspace_.on_quick_rename_file = {}; workspace_.on_delete_file = {};
         g_signal_handlers_disconnect_by_data(win_, this);
         gtk_widget_destroy(win_);
     }

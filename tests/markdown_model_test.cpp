@@ -158,6 +158,56 @@ void cancellation() {
     check(!parse_markdown("|a|b|\n|-|-|\n|c|d|", {}, &limits), "discard model that exceeds cell limit");
     check(parse_markdown("*a* **b**", {}, &limits).has_value(), "allow a model at the limit");
 }
+void source_ranges_and_tasks() {
+    const std::string src =
+        "Setext\n"
+        "======\n"
+        "\n"
+        "# ATX heading\n"
+        "\n"
+        "- [ ] First task\n"
+        "- [x] **Second** task\n"
+        "  - [ ] Nested task\n"
+        "- [ ]\n"
+        "> - [X] Quoted task\n"
+        "\n"
+        "Paragraph with [named][ref] link.\n"
+        "\n"
+        "```cpp\n"
+        "int x = 1;\n"
+        "```\n"
+        "\n"
+        "---\n"
+        "\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n"
+        "\n"
+        "[ref]: https://example.org\n";
+    auto m = parse(src);
+    auto slice = [&](std::size_t i) {
+        const auto& b = m.blocks.at(i);
+        return std::string_view(src).substr(b.source_offset, b.source_end - b.source_offset);
+    };
+    check(slice(0) == "Setext\n======", "setext heading source range");
+    check(slice(1) == "# ATX heading", "atx heading source range");
+    check(slice(2) == "- [ ] First task", "first task source range");
+    check(slice(3) == "- [x] **Second** task", "second task source range");
+    check(slice(4) == "  - [ ] Nested task", "nested task source range");
+    check(slice(5) == "- [ ]", "empty task source range");
+    check(slice(6) == "> - [X] Quoted task", "quoted task source range");
+    check(slice(7) == "Paragraph with [named][ref] link.", "ref link must not stretch paragraph source range");
+    check(slice(8) == "```cpp\nint x = 1;\n```", "fenced code source range includes fences");
+    check(slice(9) == "---", "thematic break source range");
+    check(slice(10) == "| A | B |", "table header source range");
+    check(slice(11) == "| 1 | 2 |", "table row source range");
+    check(m.tasks.size() == 5, "five task items extracted");
+    check(src[m.tasks[0].mark_offset] == ' ' && !m.tasks[0].checked, "task 0 mark offset");
+    check(src[m.tasks[1].mark_offset] == 'x' && m.tasks[1].checked, "task 1 mark offset");
+    check(src[m.tasks[2].mark_offset] == ' ' && !m.tasks[2].checked, "task 2 mark offset");
+    check(src[m.tasks[3].mark_offset] == ' ' && !m.tasks[3].checked, "task 3 empty mark offset");
+    check(src[m.tasks[4].mark_offset] == 'X' && m.tasks[4].checked, "task 4 quoted mark offset");
+}
 } // namespace
 
 int main() {
@@ -166,6 +216,7 @@ int main() {
         lists_and_tables();
         images_and_entities();
         cancellation();
+        source_ranges_and_tasks();
     } catch (const std::exception& error) {
         std::cerr << "Markdown model test failed: " << error.what() << '\n';
         return 1;

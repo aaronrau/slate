@@ -283,6 +283,26 @@ void sparseFile(const fs::path& dir) {
     doc.save(path);
     check(contents(path) == "HelloADEND", "compact huge deletion");
 }
+
+void relocateAfterRename(const fs::path& dir) {
+    const auto txt = dir / "note.txt";
+    const auto md = dir / "note.md";
+    writeFile(txt, "- [ ] first\n");
+    Document doc;
+    doc.open(txt);
+    doc.replace(3, 1, "x");
+    check(doc.dirty(), "unsaved edit before rename");
+    fs::rename(txt, md);
+    doc.relocate(md);
+    check(doc.path() == md && doc.dirty(), "relocate keeps dirty state and new path");
+    doc.save(md);
+    check(!doc.dirty() && contents(md) == "- [x] first\n", "save after relocate writes updated bytes");
+    // External content modification before relocate must be caught.
+    const auto alt = dir / "note2.txt";
+    writeFile(md, "- [x] changed externally\n");
+    fs::rename(md, alt);
+    expectError([&] { doc.relocate(alt); });
+}
 } // namespace
 
 int main() {
@@ -296,6 +316,7 @@ int main() {
         providerRevisions(box.path);
         concurrentSave(box.path);
         sparseFile(box.path);
+        relocateAfterRename(box.path);
         std::cout << "Document tests passed\n";
         return 0;
     } catch (const std::exception& error) {

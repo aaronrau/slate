@@ -20,6 +20,10 @@ public:
     void clear();
     void focus();
     void set_open_link(std::function<void(const std::filesystem::path&, const std::string&)> open);
+    void set_on_edit(std::function<void(std::uint64_t offset, std::uint64_t erase_length,
+                                        std::string_view inserted, bool coalesce)> edit);
+    bool editing() const;
+    void commit_edit();
 
 private:
     struct Impl;

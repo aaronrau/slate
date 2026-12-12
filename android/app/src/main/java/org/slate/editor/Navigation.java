@@ -4,6 +4,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.*;
 import android.net.Uri;
+import java.util.ArrayList;
 
 // The URI and label are interned once per tab. A visit is three integers plus
 // its row ID. SQLite pages the history on disk, including after an app restart.
@@ -129,6 +130,55 @@ final class Navigation extends SQLiteOpenHelper {
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
     }
+    void rename(Uri oldUri, Uri newUri, String newName, boolean preview) {
+        String oldKey = Workspace.documentKey(oldUri);
+        String newKey = Workspace.documentKey(newUri);
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            ArrayList<Long> matching = new ArrayList<>();
+            try (Cursor c = db.rawQuery("SELECT tab FROM tab_order WHERE document=?", new String[]{oldKey})) {
+                while (c.moveToNext()) matching.add(c.getLong(0));
+            }
+            if (!matching.isEmpty()) {
+                long primary = matching.get(0);
+                // Remove any stale tab already occupying the target URI so UNIQUE(uri) succeeds.
+                if (!oldUri.equals(newUri)) {
+                    long colliding = scalar("SELECT id FROM tabs WHERE uri=?", newUri.toString());
+                    if (colliding != 0 && colliding != primary) {
+                        db.execSQL("UPDATE visits SET tab=? WHERE tab=?", new Object[]{primary, colliding});
+                        String[] cid = {Long.toString(colliding)};
+                        long cslot = scalar("SELECT slot FROM tab_order WHERE tab=?", cid);
+                        db.delete("tabs", "id=?", cid);
+                        db.delete("unavailable", "tab=?", cid);
+                        db.delete("tab_order", "tab=?", cid);
+                        if (cslot > 0) {
+                            db.execSQL("UPDATE tab_order SET slot=-slot WHERE slot>?", new Object[]{cslot});
+                            db.execSQL("UPDATE tab_order SET slot=-slot-1 WHERE slot<0");
+                        }
+                    }
+                }
+                db.execSQL("UPDATE tabs SET uri=?,name=?,preview=? WHERE id=?",
+                    new Object[]{newUri.toString(), newName, preview ? 1 : 0, primary});
+                db.execSQL("UPDATE tab_order SET document=? WHERE tab=?", new Object[]{newKey, primary});
+                for (int i = 1; i < matching.size(); i++) {
+                    long dup = matching.get(i);
+                    db.execSQL("UPDATE visits SET tab=? WHERE tab=?", new Object[]{primary, dup});
+                    String[] did = {Long.toString(dup)};
+                    long dslot = scalar("SELECT slot FROM tab_order WHERE tab=?", did);
+                    db.delete("tabs", "id=?", did);
+                    db.delete("unavailable", "tab=?", did);
+                    db.delete("tab_order", "tab=?", did);
+                    if (dslot > 0) {
+                        db.execSQL("UPDATE tab_order SET slot=-slot WHERE slot>?", new Object[]{dslot});
+                        db.execSQL("UPDATE tab_order SET slot=-slot-1 WHERE slot<0");
+                    }
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
     // Keep interned tab IDs stable. Compact only the small tab ordering table,
     // while indexed visit removal touches just this document's history.
     void remove(Uri uri) {
