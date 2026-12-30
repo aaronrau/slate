@@ -502,6 +502,22 @@ final class WorkspaceTree implements AutoCloseable {
         });
     }
 
+    void removeMissingFile(Uri target) {
+        if (target == null) return;
+        boolean changed = grants.entrySet().removeIf(e -> !e.getValue().folder && sameDocument(e.getValue().uri, target));
+        for (UriPermission p : ui.getContentResolver().getPersistedUriPermissions()) {
+            if (wholeTree(p.getUri()) || !sameDocument(p.getUri(), target)) continue;
+            int flags = (p.isReadPermission() ? Intent.FLAG_GRANT_READ_URI_PERMISSION : 0)
+                | (p.isWritePermission() ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0);
+            try { ui.getContentResolver().releasePersistableUriPermission(p.getUri(), flags); }
+            catch (SecurityException ignored) {}
+        }
+        if (changed) {
+            rebuild();
+            if (search.active()) search.restart();
+        }
+    }
+
     void deleted(Uri target) {
         grantGeneration++;
         grants.entrySet().removeIf(e -> !e.getValue().folder && sameDocument(e.getValue().uri, target));

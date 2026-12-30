@@ -40,6 +40,24 @@ main.editable [data-src]:hover { outline: 1px dashed color-mix(in srgb, var(--bo
 }
 .inline-row-cell { padding: .2em; border: 1px solid var(--border); }
 .inline-row-cell > .inline-editor { margin: 0; }
+.editing-cell { padding: .15em; }
+.cell-editor { margin: 0; padding: .25em .4em; min-height: 1.8em; min-width: 5em; }
+.task-box-table { margin: 0 .35em .1em 0; }
+.table-tools {
+  display: flex; flex-wrap: wrap; gap: .3rem; margin: -.35rem 0 .85rem; padding: .3rem;
+  border: 1px solid var(--border); border-radius: .35rem; background: var(--surface);
+  -webkit-user-select: none; user-select: none;
+}
+.table-tools button {
+  font: inherit; font-size: .85rem; line-height: 1; color: var(--text);
+  background: var(--background); border: 1px solid var(--border); border-radius: .25rem;
+  padding: .4em .6em; cursor: pointer;
+}
+.table-tools button:disabled { opacity: .4; cursor: default; }
+.table-tools button[data-table-action="done"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+@media (pointer: coarse) {
+  .table-tools button { padding: .55em .75em; min-height: 2.3em; }
+}
 .inline-placeholder { color: var(--muted); font-style: italic; padding: .25em 0; cursor: text; }
 a { color: var(--accent); }
 blockquote { margin-inline: 0; padding-inline-start: 1em; border-inline-start: .2em solid var(--border); color: var(--muted); }

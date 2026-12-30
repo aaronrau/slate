@@ -25,6 +25,13 @@ Java_org_slate_editor_NativeDocument_create(JNIEnv* env, jclass) {
     return reinterpret_cast<jlong>(result);
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_slate_editor_NativeDocument_cloneHandle(JNIEnv* env, jclass, jlong handle) {
+    auto* result = slate_document_snapshot(doc(handle));
+    if (!result) error(env, slate_document_error(doc(handle)));
+    return reinterpret_cast<jlong>(result);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_slate_editor_NativeDocument_destroy(JNIEnv*, jclass, jlong handle) {
     slate_document_free(doc(handle));

@@ -236,6 +236,79 @@ public final class FilesPaneTest extends ActivityInstrumentationTestCase2<MainAc
         waitForView("entry.txt, current file");
         assertNull(main(() -> view("Actions for notes.md")));
         assertFalse(ws.list(nested, 0, null).entries().stream().anyMatch(e -> e.name().equals("notes.md")));
+
+        // Verify local Markdown images and relative .md#heading links inside a granted folder.
+        verifyMarkdownLocalImagesAndLinks(activity, ws, nested);
+    }
+
+    private void verifyMarkdownLocalImagesAndLinks(MainActivity activity, Workspace ws, Uri nested) throws Throwable {
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(64, 48, android.graphics.Bitmap.Config.ARGB_8888);
+        bmp.eraseColor(0xff4477aa);
+        ByteArrayOutputStream pngBytes = new ByteArrayOutputStream();
+        assertTrue(bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, pngBytes));
+        bmp.recycle();
+
+        Uri photo = ws.create(nested, "photo.png").uri();
+        try (OutputStream out = activity.getContentResolver().openOutputStream(photo, "wt")) {
+            assertNotNull(out);
+            out.write(pngBytes.toByteArray());
+        }
+        Uri target = ws.create(nested, "target.md").uri();
+        try (OutputStream out = activity.getContentResolver().openOutputStream(target, "wt")) {
+            assertNotNull(out);
+            out.write("# Target\n\nIntro\n\n## Second Section\n\nArrived!\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        Uri guide = ws.create(nested, "guide.md").uri();
+        try (OutputStream out = activity.getContentResolver().openOutputStream(guide, "wt")) {
+            assertNotNull(out);
+            out.write("# Guide\n\n![Local photo](photo.png)\n\n![Blocked](../../../../etc/passwd)\n\n[Open target](target.md#second-section)\n"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        main(() -> { activity.requestOpen(guide, -1, 0, null); return null; });
+        await("Markdown local image loads and traversal image stays blocked", () -> {
+            AtomicReference<String> probe = new AtomicReference<>("");
+            getInstrumentation().runOnMainSync(() -> {
+                PreviewPane web = findPreview(activity.getWindow().getDecorView());
+                if (web != null) {
+                    web.evaluateJavascript(
+                        "(()=>{const imgs=document.querySelectorAll('img');" +
+                        "if(imgs.length!==2)return 'count:'+imgs.length;" +
+                        "return [imgs[0].complete,imgs[0].naturalWidth,imgs[0].naturalHeight,imgs[1].naturalWidth].join(',');})()",
+                        probe::set);
+                }
+            });
+            Thread.sleep(80);
+            return "\"true,64,48,0\"".equals(probe.get());
+        });
+
+        // Click the relative Markdown link with a #heading anchor and confirm target.md opens in Preview.
+        main(() -> {
+            PreviewPane web = findPreview(activity.getWindow().getDecorView());
+            assertNotNull(web);
+            web.evaluateJavascript("document.querySelector('a[href=\"target.md#second-section\"]').click()", null);
+            return null;
+        });
+        await("relative Markdown link opens target.md in Preview", () -> {
+            AtomicReference<String> probe = new AtomicReference<>("");
+            getInstrumentation().runOnMainSync(() -> {
+                PreviewPane web = findPreview(activity.getWindow().getDecorView());
+                if (web != null) {
+                    web.evaluateJavascript("document.getElementById('heading-second-section')?.textContent || ''", probe::set);
+                }
+            });
+            Thread.sleep(80);
+            return "\"Second Section\"".equals(probe.get());
+        });
+    }
+
+    private PreviewPane findPreview(View v) {
+        if (v instanceof PreviewPane p && p.isShown()) return p;
+        if (v instanceof ViewGroup g) for (int i = 0; i < g.getChildCount(); i++) {
+            PreviewPane found = findPreview(g.getChildAt(i));
+            if (found != null) return found;
+        }
+        return null;
     }
 
     public void testGrantedFolderOpensAsAdaptiveInlineTree() throws Throwable {

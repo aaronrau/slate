@@ -89,8 +89,16 @@ final class Appearance {
         ScrollView scroll = new ScrollView(context);
         scroll.addView(fields);
         AlertDialog dialog = builder.setTitle("Appearance").setView(scroll)
-            .setPositiveButton("Save", null).setNegativeButton("Cancel", null).create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            .setPositiveButton("Save", null)
+            .setNeutralButton("Restore defaults", null)
+            .setNegativeButton("Cancel", null).create();
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                int m = selected[0] ? 1 : 0;
+                System.arraycopy(DEFAULTS[m], 0, draft[m], 0, KEYS.length);
+                fill.run();
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             SharedPreferences.Editor editor = store.edit();
             for (int i = 0; i < inputs.length; i++) draft[selected[0] ? 1 : 0][i] = inputs[i].getText().toString();
             for (int m = 0; m <= 1; m++) for (int i = 0; i < KEYS.length; i++) {
@@ -106,7 +114,8 @@ final class Appearance {
             editor.putBoolean("dark", dark).apply();
             dialog.dismiss();
             apply.run();
-        }));
+        });
+        });
         dialog.show();
     }
 }

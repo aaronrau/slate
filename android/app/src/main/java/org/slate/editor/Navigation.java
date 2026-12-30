@@ -10,7 +10,7 @@ import java.util.ArrayList;
 // its row ID. SQLite pages the history on disk, including after an app restart.
 final class Navigation extends SQLiteOpenHelper {
     record Place(long visit, long tab, Uri uri, String name, long offset, boolean preview) {}
-    private long cursor;
+    private volatile long cursor;
 
     Navigation(Context context) {
         this(context, "navigation.db");
@@ -62,36 +62,70 @@ final class Navigation extends SQLiteOpenHelper {
         }
     }
 
-    Place tab(long id) {
+    synchronized Place tab(long id) {
         return select("SELECT 0,id,uri,name,offset,preview FROM tabs WHERE id=?", id);
     }
 
-    Place tabAt(int index) {
+    synchronized Place tabAt(int index) {
         return select("SELECT 0,t.id,t.uri,t.name,t.offset,t.preview FROM tabs t JOIN tab_order o ON t.id=o.tab WHERE o.slot=?", (long)index + 1);
     }
 
-    int indexOf(long tab) {
+    synchronized java.util.List<Place> openTabs(int limit) {
+        ArrayList<Place> result = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+            "SELECT 0,t.id,t.uri,t.name,t.offset,t.preview FROM tabs t JOIN tab_order o ON t.id=o.tab ORDER BY o.slot LIMIT ?",
+            new String[]{Integer.toString(limit)})) {
+            while (c.moveToNext()) {
+                result.add(new Place(c.getLong(0), c.getLong(1), Uri.parse(c.getString(2)),
+                    c.getString(3), c.getLong(4), c.getInt(5) == 1));
+            }
+        }
+        return result;
+    }
+
+    synchronized int indexOf(long tab) {
         return (int)(scalar("SELECT slot FROM tab_order WHERE tab=?", Long.toString(tab)) - 1);
     }
 
-    Place relative(int steps) {
+    synchronized Place adjacentTab(long tab) {
+        long slot = scalar("SELECT slot FROM tab_order WHERE tab=?", Long.toString(tab));
+        if (slot <= 0) return null;
+        Place left = slot > 1 ? tabAt((int)(slot - 2)) : null;
+        return left != null ? left : tabAt((int)slot);
+    }
+
+    synchronized void closeTab(long tab) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            long slot = scalar("SELECT slot FROM tab_order WHERE tab=?", Long.toString(tab));
+            if (slot > 0) {
+                db.delete("tab_order", "tab=?", new String[]{Long.toString(tab)});
+                db.execSQL("UPDATE tab_order SET slot=-slot WHERE slot>?", new Object[]{slot});
+                db.execSQL("UPDATE tab_order SET slot=-slot-1 WHERE slot<0");
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
+    synchronized Place relative(int steps) {
         return from(cursor, steps);
     }
 
-    Place from(long visit, int direction) {
+    synchronized Place from(long visit, int direction) {
         String condition = direction < 0 ? "v.id<? ORDER BY v.id DESC"
             : direction > 0 ? "v.id>? ORDER BY v.id" : "v.id=?";
         return select("SELECT v.id,t.id,t.uri,t.name,v.offset,v.preview FROM visits v JOIN tabs t ON t.id=v.tab "
             + "WHERE v.tab NOT IN (SELECT tab FROM unavailable) AND " + condition + " LIMIT 1", visit);
     }
 
-    void unavailable(long tab) {
+    synchronized void unavailable(long tab) {
         getWritableDatabase().execSQL("INSERT OR IGNORE INTO unavailable(tab) VALUES(?)", new Object[]{tab});
     }
 
-    int tabCount() { return (int)Math.min(Integer.MAX_VALUE, scalar("SELECT MAX(slot) FROM tab_order")); }
+    synchronized int tabCount() { return (int)Math.min(Integer.MAX_VALUE, scalar("SELECT MAX(slot) FROM tab_order")); }
 
-    void remember(long offset, boolean preview) {
+    synchronized void remember(long offset, boolean preview) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -102,12 +136,12 @@ final class Navigation extends SQLiteOpenHelper {
         } finally { db.endTransaction(); }
     }
 
-    void activate(long id) {
+    synchronized void activate(long id) {
         getWritableDatabase().execSQL("UPDATE position SET visit=?", new Object[]{id});
         cursor = id;
     }
 
-    void visit(Uri uri, String name, long offset, boolean preview) {
+    synchronized void visit(Uri uri, String name, long offset, boolean preview) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -130,7 +164,7 @@ final class Navigation extends SQLiteOpenHelper {
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
     }
-    void rename(Uri oldUri, Uri newUri, String newName, boolean preview) {
+    synchronized void rename(Uri oldUri, Uri newUri, String newName, boolean preview) {
         String oldKey = Workspace.documentKey(oldUri);
         String newKey = Workspace.documentKey(newUri);
         SQLiteDatabase db = getWritableDatabase();
@@ -181,7 +215,7 @@ final class Navigation extends SQLiteOpenHelper {
 
     // Keep interned tab IDs stable. Compact only the small tab ordering table,
     // while indexed visit removal touches just this document's history.
-    void remove(Uri uri) {
+    synchronized void remove(Uri uri) {
         String key = Workspace.documentKey(uri);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
@@ -197,6 +231,13 @@ final class Navigation extends SQLiteOpenHelper {
                 db.delete("tab_order", "tab=?", id);
                 db.execSQL("UPDATE tab_order SET slot=-slot WHERE slot>?", new Object[]{slot});
                 db.execSQL("UPDATE tab_order SET slot=-slot-1 WHERE slot<0");
+            }
+            long orphan = scalar("SELECT id FROM tabs WHERE uri=?", uri.toString());
+            if (orphan != 0) {
+                String[] id = {Long.toString(orphan)};
+                db.delete("visits", "tab=?", id);
+                db.delete("tabs", "id=?", id);
+                db.delete("unavailable", "tab=?", id);
             }
             if (relative(0) == null) {
                 Place before = relative(-1);

@@ -80,8 +80,15 @@ public final class EditorTest extends ActivityInstrumentationTestCase2<MainActiv
         ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
         ContentValues metadata = new ContentValues();
         metadata.put(MediaStore.MediaColumns.DISPLAY_NAME, "Slate test " + System.nanoTime() + ext);
-        metadata.put(MediaStore.MediaColumns.MIME_TYPE, ext.equals(".md") ? "text/markdown" :
-            ext.equals(".html") ? "text/html" : "text/plain");
+        String mime = switch (ext) {
+            case ".md" -> "text/markdown";
+            case ".html" -> "text/html";
+            case ".csv" -> "text/csv";
+            case ".png" -> "image/png";
+            case ".jpg", ".jpeg" -> "image/jpeg";
+            default -> "text/plain";
+        };
+        metadata.put(MediaStore.MediaColumns.MIME_TYPE, mime);
         metadata.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/");
         metadata.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, metadata);
@@ -452,6 +459,62 @@ public final class EditorTest extends ActivityInstrumentationTestCase2<MainActiv
         } finally { resolver.delete(uri, null, null); }
     }
 
+    public void testMarkdownTableCheckboxesFullTableEditAndPreviewToggle() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        String initial = "# Plan\n\n- [ ] Outside item\n\n| Task | Status |\n| --- | --- |\n| [ ] Ship Android | [x] Ready |\n| `[ ]` literal | [ ] Verify |\n";
+        Uri uri = create(".md", initial.getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, uri));
+            getActivity();
+            await("opening Markdown preview with list and table checkboxes", () -> view(PreviewPane.class, null) != null);
+            PreviewPane web = onUi(() -> view(PreviewPane.class, null));
+            AtomicReference<String> probe = new AtomicReference<>("");
+            await("rendering 4 interactive checkboxes (1 list + 3 table, ignoring code span)", () -> {
+                web.evaluateJavascript(
+                    "(()=>{const b=document.querySelectorAll('.task-box');" +
+                    "return [b.length,b[0]?.checked,b[1]?.checked,b[2]?.checked,b[3]?.checked].join(',')})()", probe::set);
+                return "\"4,false,false,true,false\"".equals(probe.get());
+            });
+            // Toggle list checkbox + first and third table checkboxes.
+            onUi(() -> {
+                web.evaluateJavascript(
+                    "(()=>{const b=document.querySelectorAll('.task-box');b[0].click();b[1].click();b[3].click();})()", null);
+                return null;
+            });
+            await("toggles mark document dirty", () -> view(Button.class, "Save file").isEnabled());
+            // Tap a table cell, add a row and column via the table toolbar, edit the new cell, and finish.
+            onUi(() -> {
+                web.evaluateJavascript(
+                    "(()=>{const td=document.querySelector('tbody tr td');td.click();" +
+                    "document.querySelector('[data-table-action=\"add-row\"]').click();" +
+                    "const ta=document.querySelector('.cell-editor');ta.value='[ ] Added row';" +
+                    "ta.dispatchEvent(new Event('input',{bubbles:true}));" +
+                    "document.querySelector('[data-table-action=\"add-col\"]').click();" +
+                    "document.querySelector('[data-table-action=\"done\"]').click();})()", null);
+                return null;
+            });
+            await("table shows added row, column, and checkbox", () -> {
+                web.evaluateJavascript(
+                    "(()=>{return [document.querySelectorAll('thead th').length," +
+                    "document.querySelectorAll('tbody tr').length," +
+                    "document.querySelectorAll('.task-box').length].join(',')})()", probe::set);
+                return "\"3,3,5\"".equals(probe.get());
+            });
+            // Disable MD Preview via the dedicated Switch and verify raw Markdown text is editable.
+            onUi(() -> view(Button.class, "Switch preview").performClick());
+            await("disabling MD Preview shows updated raw Markdown text", () -> {
+                EditText ed = view(EditText.class, null);
+                if (ed == null) return false;
+                String s = ed.getText().toString();
+                return s.contains("- [x] Outside item")
+                    && s.contains("| [x] Ship Android | [x] Ready |")
+                    && s.contains("| [ ] Added row |")
+                    && s.contains("| `[ ]` literal | [x] Verify |");
+            });
+        } finally { resolver.delete(uri, null, null); }
+    }
+
     public void testMediaStoreRenameAndSaveDirect() throws Exception {
         if (Build.VERSION.SDK_INT < 29) return;
         Context context = getInstrumentation().getTargetContext();
@@ -527,6 +590,213 @@ public final class EditorTest extends ActivityInstrumentationTestCase2<MainActiv
                 assertEquals("- [ ] Draft\n- [x] Unsaved item\n", new String(bytes.toByteArray(), UTF_8));
             }
         } finally { resolver.delete(uri, null, null); }
+    }
+
+    public void testMissingTabsAreClosedOutWithoutErrorDialog() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        Uri valid = create(".txt", "still here".getBytes(UTF_8));
+        Uri gone = create(".txt", "will vanish".getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, valid));
+            MainActivity activity = getActivity();
+            await("opening valid file", () -> view(EditText.class, null) != null
+                && "still here".equals(view(EditText.class, null).getText().toString()));
+            onUi(() -> { activity.requestOpen(gone, -1, 0, null); return null; });
+            await("opening second file", () -> view(EditText.class, null) != null
+                && "will vanish".equals(view(EditText.class, null).getText().toString()));
+            // Delete the second file behind Slate's back and switch back to valid, then tap the missing tab.
+            onUi(() -> view(Button.class, "Previous file").performClick());
+            await("returned to valid file", () -> view(EditText.class, null) != null
+                && "still here".equals(view(EditText.class, null).getText().toString()));
+            resolver.delete(gone, null, null);
+            onUi(() -> view(Button.class, "Next file").performClick());
+            // Forward to the missing file must close out the dead tab without popping an error dialog.
+            await("missing file tab removed cleanly", () -> {
+                Gallery tabStrip = view(Gallery.class, null);
+                return view(Button.class, "More options").isEnabled()
+                    && tabStrip != null && tabStrip.getCount() == 1
+                    && "still here".equals(view(EditText.class, null).getText().toString());
+            });
+            assertNull(getInstrumentation().getUiAutomation().getRootInActiveWindow() == null ? null
+                : getInstrumentation().getUiAutomation().getRootInActiveWindow()
+                    .findAccessibilityNodeInfosByViewId("android:id/message").stream().findFirst().orElse(null));
+        } finally {
+            resolver.delete(valid, null, null);
+            try { resolver.delete(gone, null, null); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    public void testCloseTabSelectsAdjacentAndPreservesHistory() {
+        Context context = getInstrumentation().getTargetContext();
+        String dbName = "test-close-tab-" + System.nanoTime();
+        Uri a = Uri.parse("content://test/a"), b = Uri.parse("content://test/b"), c = Uri.parse("content://test/c");
+        try (Navigation nav = new Navigation(context, dbName)) {
+            nav.visit(a, "a.txt", 0, false);
+            long tabA = nav.relative(0).tab();
+            nav.visit(b, "b.md", 10, true);
+            long tabB = nav.relative(0).tab();
+            nav.visit(c, "c.csv", 20, true);
+            long tabC = nav.relative(0).tab();
+            assertEquals(3, nav.tabCount());
+            assertEquals(b, nav.adjacentTab(tabC).uri());
+            nav.closeTab(tabB);
+            assertEquals(2, nav.tabCount());
+            assertEquals(a, nav.tabAt(0).uri());
+            assertEquals(c, nav.tabAt(1).uri());
+            assertEquals(c, nav.adjacentTab(tabA).uri());
+            nav.closeTab(tabA);
+            assertEquals(1, nav.tabCount());
+            assertNull(nav.adjacentTab(tabC));
+            nav.closeTab(tabC);
+            assertEquals(0, nav.tabCount());
+            // Re-visiting restores a tab into tab_order.
+            nav.visit(a, "a.txt", 5, false);
+            assertEquals(1, nav.tabCount());
+            assertEquals(a, nav.tabAt(0).uri());
+        } finally { context.deleteDatabase(dbName); }
+    }
+
+    public void testStandaloneImagePreviewPngAlphaJpegExifAndZoom() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        // Build a 120x80 transparent PNG in memory.
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(120, 80, android.graphics.Bitmap.Config.ARGB_8888);
+        bmp.eraseColor(0x80336699);
+        ByteArrayOutputStream pngOut = new ByteArrayOutputStream();
+        assertTrue(bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, pngOut));
+        bmp.recycle();
+
+        // Build a 160x90 JPEG with EXIF Orientation 6 (90 deg CW -> displayed as 90x160).
+        android.graphics.Bitmap jbmp = android.graphics.Bitmap.createBitmap(160, 90, android.graphics.Bitmap.Config.ARGB_8888);
+        jbmp.eraseColor(0xff228844);
+        File tmpJpg = File.createTempFile("slate-exif-", ".jpg", getInstrumentation().getTargetContext().getCacheDir());
+        byte[] jpgBytes;
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmpJpg)) {
+                assertTrue(jbmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, fos));
+            }
+            android.media.ExifInterface exif = new android.media.ExifInterface(tmpJpg.getAbsolutePath());
+            exif.setAttribute(android.media.ExifInterface.TAG_ORIENTATION,
+                Integer.toString(android.media.ExifInterface.ORIENTATION_ROTATE_90));
+            exif.saveAttributes();
+            jpgBytes = java.nio.file.Files.readAllBytes(tmpJpg.toPath());
+        } finally {
+            jbmp.recycle();
+            tmpJpg.delete();
+        }
+
+        Uri pngUri = create(".png", pngOut.toByteArray());
+        Uri jpgUri = create(".jpg", jpgBytes);
+        Uri badUri = create(".png", "not-a-valid-png".getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, pngUri));
+            MainActivity activity = getActivity();
+            await("rendering PNG in ImagePreviewPane", () -> {
+                ImagePreviewPane pane = view(ImagePreviewPane.class, null);
+                return pane != null && pane.isReady();
+            });
+            assertNull(onUi(() -> view(EditText.class, null)));
+            assertNull(onUi(() -> view(Button.class, "Switch preview")));
+            assertNull(onUi(() -> view(Button.class, "Save file")));
+            ImagePreviewPane pane = onUi(() -> view(ImagePreviewPane.class, null));
+            assertEquals(120, onUi(pane::imageWidth).intValue());
+            assertEquals(80, onUi(pane::imageHeight).intValue());
+            assertTrue(onUi(pane::hasAlpha));
+            assertEquals(1.0, onUi(pane::zoomLevel), 0.01);
+
+            onUi(() -> view(Button.class, "Zoom in").performClick());
+            assertTrue(onUi(pane::zoomLevel) > 1.2);
+            onUi(() -> view(Button.class, "Actual size").performClick());
+            assertEquals(1.0, onUi(pane::zoomLevel), 0.01);
+            onUi(() -> view(Button.class, "Fit image").performClick());
+            assertTrue(onUi(pane::zoomLevel) > 1.0);
+
+            // Switch to EXIF-rotated JPEG and verify display dimensions are transposed (90x160).
+            onUi(() -> { activity.requestOpen(jpgUri, -1, 0, null); return null; });
+            await("rendering EXIF-rotated JPEG", () -> {
+                ImagePreviewPane p = view(ImagePreviewPane.class, null);
+                return p != null && p.isReady() && p.imageWidth() == 90 && p.imageHeight() == 160;
+            });
+            assertFalse(onUi(() -> view(ImagePreviewPane.class, null).hasAlpha()));
+
+            // Corrupt image shows error gracefully without crashing.
+            onUi(() -> { activity.requestOpen(badUri, -1, 0, null); return null; });
+            await("reporting corrupt image error", () -> {
+                ImagePreviewPane p = view(ImagePreviewPane.class, null);
+                return p != null && p.errorMessage() != null && !p.errorMessage().isEmpty();
+            });
+        } finally {
+            resolver.delete(pngUri, null, null);
+            resolver.delete(jpgUri, null, null);
+            resolver.delete(badUri, null, null);
+        }
+    }
+
+    public void testCsvPreviewIndexSelectCopyAndUnsavedEdit() throws Throwable {
+        if (Build.VERSION.SDK_INT < 29) return;
+        StringBuilder sb = new StringBuilder("Item,Price,Notes\n");
+        sb.append("\"Bike, Road\",$1299.50,\"Fast 🚲\nMultiline\"\n");
+        for (int i = 2; i <= 1500; i++) {
+            sb.append("Item ").append(i).append(',').append(i * 10).append(".25,Note ").append(i).append('\n');
+        }
+        Uri csvUri = create(".csv", sb.toString().getBytes(UTF_8));
+        ContentResolver resolver = getInstrumentation().getTargetContext().getContentResolver();
+        try {
+            setActivityIntent(new Intent(Intent.ACTION_VIEW, csvUri));
+            getActivity();
+            await("opening CSV in CsvPreviewPane and finishing index", () -> {
+                CsvPreviewPane pane = view(CsvPreviewPane.class, null);
+                return pane != null && pane.isComplete() && pane.indexedRows() == 1500;
+            });
+            CsvPreviewPane pane = onUi(() -> view(CsvPreviewPane.class, null));
+            assertEquals(3, onUi(pane::columnCount).intValue());
+            assertEquals("Item", onUi(() -> pane.columnName(0)));
+            assertEquals("Price", onUi(() -> pane.columnName(1)));
+            assertTrue(onUi(() -> pane.isNumericColumn(1)));
+            assertFalse(onUi(() -> pane.isNumericColumn(0)));
+
+            // Select the first data row's quoted multiline emoji cell and copy to clipboard.
+            onUi(() -> {
+                pane.scrollToRow(0);
+                pane.selectCell(pane.currentByteOffset(), 0, 2);
+                return null;
+            });
+            assertEquals("Fast 🚲\nMultiline", onUi(pane::selectedCellText));
+            onUi(() -> view(Button.class, "Copy selected cell").performClick());
+            String clip = onUi(() -> {
+                android.content.ClipboardManager cb = (android.content.ClipboardManager)
+                    getActivity().getSystemService(Context.CLIPBOARD_SERVICE);
+                return cb != null && cb.hasPrimaryClip() ? cb.getPrimaryClip().getItemAt(0).getText().toString() : "";
+            });
+            assertEquals("Fast 🚲\nMultiline", clip);
+
+            // Scroll deep into the CSV and verify virtualization works.
+            onUi(() -> { pane.scrollToRow(1200); pane.selectCell(pane.currentByteOffset(), 1200, 0); return null; });
+            assertEquals("Item 1201", onUi(pane::selectedCellText));
+
+            // Switch to Source, make an unsaved edit on row 1, switch back to Preview and confirm live update.
+            onUi(() -> { pane.scrollToRow(0); view(Button.class, "Switch preview").performClick(); return null; });
+            await("switching CSV to editable Source", () -> view(EditText.class, null) != null
+                && view(EditText.class, null).getText().toString().startsWith("Item,Price,Notes"));
+            onUi(() -> {
+                EditText ed = view(EditText.class, null);
+                int pos = ed.getText().toString().indexOf("$1299.50");
+                assertTrue(pos >= 0);
+                ed.getText().replace(pos, pos + "$1299.50".length(), "$1499.00");
+                view(Button.class, "Switch preview").performClick();
+                return null;
+            });
+            await("CSV preview reflects unsaved Source edit", () -> {
+                CsvPreviewPane p = view(CsvPreviewPane.class, null);
+                if (p == null || !p.isComplete()) return false;
+                p.scrollToRow(0);
+                p.selectCell(p.currentByteOffset(), 0, 1);
+                return "$1499.00".equals(p.selectedCellText());
+            });
+        } finally {
+            resolver.delete(csvUri, null, null);
+        }
     }
 
     private void sendTouch(long down, int action, float x, float y) {

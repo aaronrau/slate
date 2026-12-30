@@ -15,7 +15,7 @@ Use **New File** in the sidebar to create a named file in a writable folder. On 
 
 The Apple app opens 64 KiB pages. Android uses 32 KiB for source and 128 KiB for preview. Both load the offline Markdown preview on demand and preserve the rest of the file when editing a page. Formatting constructs that cross a page boundary can render independently on each side. Document providers can require a local copy when a file cannot be read at arbitrary offsets.
 
-On Android, open an `.html` or `.htm` file and tap **Source** or **Preview** to switch views. HTML Preview renders saved and unsaved content up to 16 MiB offline. For linked stylesheets, images and fonts on device storage, grant access to the containing folder through **Open folder** in Android’s file picker. Mermaid diagrams start at 100% and support touch drag, pinch, zoom buttons and **Fit**.
+On Android, open `.md`, `.html`, `.csv`, `.jpg`/`.jpeg`, or `.png` files directly in Preview. Markdown previews support interactive checklists, tap-to-edit inline blocks, local relative images and links within granted folders, and Mermaid diagrams (starting at 100% with touch drag, pinch, zoom buttons and **Fit**). HTML Preview renders saved and unsaved content up to 16 MiB offline, loading linked stylesheets, images and fonts from folders granted via **Open folder**. CSV previews use the shared native C++20 indexer for virtualized 2D scrolling, pinned headers, resizable/auto-fit columns, and cell or row copy, with **Source**/**Preview** toggling for raw edits. Image previews decode JPEG (with EXIF orientation) and PNG (with transparency checkerboard) on demand with pinch zoom up to 1600%, pan, **Fit**, and **100%**.
 
 ## GTK desktop build
 

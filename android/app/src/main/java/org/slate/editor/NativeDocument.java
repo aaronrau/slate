@@ -7,6 +7,7 @@ final class NativeDocument implements AutoCloseable {
     static { System.loadLibrary("slate_android"); }
 
     private static native long create();
+    private static native long cloneHandle(long document);
     private static native void destroy(long document);
     private static native void openFd(long document, int fd);
     private static native void rebindFd(long document, int fd);
@@ -17,7 +18,13 @@ final class NativeDocument implements AutoCloseable {
     private static native byte[] readBytes(long document, long offset, int length);
     private static native void edit(long document, long offset, long erased, byte[] inserted);
 
-    private long handle = create();
+    private long handle;
+
+    NativeDocument() { handle = create(); }
+    private NativeDocument(long handle) { this.handle = handle; }
+
+    NativeDocument snapshot() { return new NativeDocument(cloneHandle(handle)); }
+    long nativeHandle() { return handle; }
 
     void open(int fd) { openFd(handle, fd); }
     void rebind(int fd) { rebindFd(handle, fd); }

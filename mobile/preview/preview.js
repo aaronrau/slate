@@ -17,6 +17,66 @@
     return (after === 32 || after === 9 || after === 10 || after === 13) ? 4 : 0;
   }
 
+  function isTableBoxBefore(c) {
+    return c === 32 || c === 9 || c === 124 || c === 42 || c === 95 || c === 126; // space, tab, |, *, _, ~
+  }
+
+  function isTableBoxAfter(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 124 ||
+      c === 44 || c === 59 || c === 46 || c === 41 || c === 42 || c === 95 || c === 126;
+  }
+
+  function injectTableCheckboxes(state, inline, rowLine, editable, counter) {
+    const children = inline.children;
+    if (!children || !children.length) return;
+    let out = null;
+    for (let j = 0; j < children.length; j++) {
+      const c = children[j];
+      if (c.type !== "text" || !c.content.includes("[")) {
+        if (out) out.push(c);
+        continue;
+      }
+      const s = c.content;
+      const len = s.length;
+      let pos = 0, last = 0, matched = false;
+      while (pos + 2 < len) {
+        const idx = s.indexOf("[", pos);
+        if (idx < 0 || idx + 2 >= len) break;
+        const mark = s.charCodeAt(idx + 1);
+        const close = s.charCodeAt(idx + 2);
+        if (close === 93 && (mark === 32 || mark === 120 || mark === 88) &&
+            (idx === 0 || isTableBoxBefore(s.charCodeAt(idx - 1))) &&
+            (idx + 3 === len || isTableBoxAfter(s.charCodeAt(idx + 3)))) {
+          if (!out) out = children.slice(0, j);
+          if (idx > last) {
+            const before = new state.Token("text", "", 0);
+            before.content = s.slice(last, idx);
+            out.push(before);
+          }
+          const box = new state.Token("task_checkbox", "", 0);
+          box.meta = {line: rowLine, occ: counter.occ++, checked: mark !== 32, editable, inTable: true};
+          out.push(box);
+          last = idx + 3;
+          if (last < len && (s.charCodeAt(last) === 32 || s.charCodeAt(last) === 9)) last++;
+          pos = last;
+          matched = true;
+        } else {
+          pos = idx + 1;
+        }
+      }
+      if (matched) {
+        if (last < len) {
+          const tail = new state.Token("text", "", 0);
+          tail.content = s.slice(last);
+          out.push(tail);
+        }
+      } else if (out) {
+        out.push(c);
+      }
+    }
+    if (out) inline.children = out;
+  }
+
   function inlinePlainText(children) {
     if (!children) return "";
     let out = "";
@@ -34,6 +94,9 @@
     const baseLine = state.env.lineOffset || 0;
     const editable = !!state.env.editable;
     const anchors = state.env.anchors || (state.env.anchors = new Map());
+    let currentRowLine = -1;
+    let inTableCell = false;
+    const rowCounter = {occ: 0};
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (tok.type === "heading_open") {
@@ -62,7 +125,7 @@
               const checked = first.content.charCodeAt(1) !== 32;
               first.content = first.content.slice(prefixLen);
               const box = new state.Token("task_checkbox", "", 0);
-              box.meta = {line: tok.map[0] + baseLine, checked, editable};
+              box.meta = {line: tok.map[0] + baseLine, checked, editable, inTable: false};
               maybeInline.children.unshift(box);
               tok.attrJoin("class", "task-item");
             }
@@ -70,16 +133,57 @@
         }
       } else if (tok.type === "paragraph_open") {
         if (!tok.hidden && tok.map) tok.attrSet("data-src", (tok.map[0] + baseLine) + ":" + (tok.map[1] + baseLine));
-      } else if (tok.type === "tr_open" || tok.type === "hr") {
+      } else if (tok.type === "tr_open") {
+        if (tok.map) {
+          currentRowLine = tok.map[0] + baseLine;
+          rowCounter.occ = 0;
+          tok.attrSet("data-src", currentRowLine + ":" + (tok.map[1] + baseLine));
+        } else {
+          currentRowLine = -1;
+        }
+      } else if (tok.type === "tr_close") {
+        currentRowLine = -1;
+      } else if (tok.type === "th_open" || tok.type === "td_open") {
+        inTableCell = true;
+      } else if (tok.type === "th_close" || tok.type === "td_close") {
+        inTableCell = false;
+      } else if (tok.type === "inline" && inTableCell && currentRowLine >= 0) {
+        injectTableCheckboxes(state, tok, currentRowLine, editable, rowCounter);
+      } else if (tok.type === "hr") {
         if (tok.map) tok.attrSet("data-src", (tok.map[0] + baseLine) + ":" + (tok.map[1] + baseLine));
       }
     }
   });
 
   md.renderer.rules.task_checkbox = (tokens, index) => {
-    const {line, checked, editable} = tokens[index].meta;
-    return '<input type="checkbox" class="task-box" data-task-line="' + line + '"' +
+    const {line, occ, checked, editable, inTable} = tokens[index].meta;
+    return '<input type="checkbox" class="task-box' + (inTable ? ' task-box-table' : '') +
+      '" data-task-line="' + line + '"' +
+      (occ !== undefined ? ' data-task-occ="' + occ + '"' : '') +
       (checked ? " checked" : "") + (editable ? "" : " disabled") + ">";
+  };
+
+  function resolveLocalAsset(src, base) {
+    if (!src || !base) return null;
+    const trimmed = src.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return null;
+    }
+    try {
+      const baseUrl = new URL(base);
+      const resolved = new URL(trimmed, baseUrl);
+      return resolved.origin === baseUrl.origin ? resolved.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const normalImage = md.renderer.rules.image;
+  md.renderer.rules.image = (tokens, index, options, env, self) => {
+    const token = tokens[index];
+    const resolved = resolveLocalAsset(token.attrGet("src") || "", env && env.imageBase);
+    if (resolved) token.attrSet("src", resolved);
+    return normalImage(tokens, index, options, env, self);
   };
 
   function srcAttr(token, env) {
@@ -104,11 +208,16 @@
     const attr = srcAttr(tokens[index], env);
     return attr ? html.replace("<pre>", "<pre" + attr + ">") : html;
   };
-  md.renderer.rules.table_open = () => '<div class="table-scroll"><table>\n';
+  md.renderer.rules.table_open = (tokens, index, options, env) => {
+    const tok = tokens[index];
+    const base = env.lineOffset || 0;
+    const attr = tok.map ? ' data-table-src="' + (tok.map[0] + base) + ":" + (tok.map[1] + base) + '"' : "";
+    return '<div class="table-scroll"' + attr + '><table>\n';
+  };
   md.renderer.rules.table_close = () => '</table></div>\n';
 
   let revision = 0, library, work = Promise.resolve();
-  let currentMarkdown = "", currentTheme = null, currentDirectPan = false, currentEditable = false;
+  let currentMarkdown = "", currentTheme = null, currentDirectPan = false, currentEditable = false, currentImageBase = "";
   let hasRendered = false, hasDiagrams = false;
   let hasCrlf = false, isAscii = null, lineStarts = null, lineByteStarts = null, activeEdit = null;
   let pendingMarkFlips = null;
@@ -244,6 +353,47 @@
         return (after === 32 || after === 9 || after === 10 || after === 13) ? sp + 1 : -1;
       }
       return -1;
+    }
+    return -1;
+  }
+
+  // Zero-allocation scanner for the occ-th "[ ]"/"[x]"/"[X]" on a table row, skipping code spans & escapes.
+  function findTableTaskMarkIndex(source, start, end, occ) {
+    let i = start;
+    let seen = 0;
+    while (i < end) {
+      const c = source.charCodeAt(i);
+      if (c === 92 && i + 1 < end) { i += 2; continue; } // backslash escape
+      if (c === 96) { // backtick code span
+        let ticks = 1;
+        while (i + ticks < end && source.charCodeAt(i + ticks) === 96) ticks++;
+        let j = i + ticks;
+        let found = -1;
+        while (j < end) {
+          if (source.charCodeAt(j) === 96) {
+            let closeTicks = 1;
+            while (j + closeTicks < end && source.charCodeAt(j + closeTicks) === 96) closeTicks++;
+            if (closeTicks === ticks) { found = j + closeTicks; break; }
+            j += closeTicks;
+          } else {
+            j++;
+          }
+        }
+        i = found >= 0 ? found : i + ticks;
+        continue;
+      }
+      if (c === 91 && i + 2 < end && source.charCodeAt(i + 2) === 93) {
+        const mark = source.charCodeAt(i + 1);
+        if ((mark === 32 || mark === 120 || mark === 88) &&
+            (i === start || isTableBoxBefore(source.charCodeAt(i - 1))) &&
+            (i + 3 === end || isTableBoxAfter(source.charCodeAt(i + 3)))) {
+          if (seen === occ) return i + 1;
+          seen++;
+          i += 3;
+          continue;
+        }
+      }
+      i++;
     }
     return -1;
   }
@@ -628,9 +778,15 @@
 
   function syncActiveEdit() {
     if (!activeEdit) return;
-    let text = activeEdit.textarea.value;
-    if (hasCrlf) text = text.replace(/\r?\n/g, "\r\n");
-    const wire = activeEdit.appendMode && text.length ? activeEdit.appendPrefix + text : text;
+    let wire;
+    if (activeEdit.kind === "table") {
+      syncCurrentCellToTable(activeEdit);
+      wire = serializeMarkdownTable(activeEdit.table, hasCrlf);
+    } else {
+      let text = activeEdit.textarea.value;
+      if (hasCrlf) text = text.replace(/\r?\n/g, "\r\n");
+      wire = activeEdit.appendMode && text.length ? activeEdit.appendPrefix + text : text;
+    }
     const prev = activeEdit.synced;
     if (wire === prev) return;
     let prefix = 0;
@@ -661,7 +817,7 @@
 
   function shiftLineAttrsAfter(node, thresholdLine, delta) {
     if (!delta) return;
-    const all = output.querySelectorAll("[data-src],[data-task-line]");
+    const all = output.querySelectorAll("[data-src],[data-table-src],[data-task-line]");
     for (let i = 0; i < all.length; i++) {
       const el = all[i];
       if (el.dataset.src) {
@@ -670,11 +826,401 @@
         const e = Number(el.dataset.src.slice(colon + 1));
         if (s >= thresholdLine) el.dataset.src = (s + delta) + ":" + (e + delta);
       }
+      if (el.dataset.tableSrc) {
+        const colon = el.dataset.tableSrc.indexOf(":");
+        const s = Number(el.dataset.tableSrc.slice(0, colon));
+        const e = Number(el.dataset.tableSrc.slice(colon + 1));
+        if (s >= thresholdLine) el.dataset.tableSrc = (s + delta) + ":" + (e + delta);
+      }
       if (el.dataset.taskLine !== undefined) {
         const l = Number(el.dataset.taskLine);
         if (l >= thresholdLine) el.dataset.taskLine = String(l + delta);
       }
     }
+  }
+
+  // --- Structured Markdown table parser/serializer and live full-table editor ---
+  function splitTableRow(line) {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) {
+      let backslashes = 0;
+      for (let k = s.length - 2; k >= 0 && s.charCodeAt(k) === 92; k--) backslashes++;
+      if ((backslashes & 1) === 0) s = s.slice(0, -1);
+    }
+    const cells = [];
+    let start = 0;
+    let i = 0;
+    const len = s.length;
+    while (i < len) {
+      const c = s.charCodeAt(i);
+      if (c === 92 && i + 1 < len) { i += 2; continue; }
+      if (c === 96) {
+        let ticks = 1;
+        while (i + ticks < len && s.charCodeAt(i + ticks) === 96) ticks++;
+        let j = i + ticks, found = -1;
+        while (j < len) {
+          if (s.charCodeAt(j) === 96) {
+            let ct = 1;
+            while (j + ct < len && s.charCodeAt(j + ct) === 96) ct++;
+            if (ct === ticks) { found = j + ct; break; }
+            j += ct;
+          } else j++;
+        }
+        i = found >= 0 ? found : i + ticks;
+        continue;
+      }
+      if (c === 124) {
+        cells.push(s.slice(start, i).trim());
+        start = i + 1;
+      }
+      i++;
+    }
+    cells.push(s.slice(start).trim());
+    return cells;
+  }
+
+  function sanitizeTableCell(text) {
+    const clean = text.replace(/\r?\n/g, " ").trim();
+    let out = "", i = 0, len = clean.length;
+    while (i < len) {
+      const c = clean.charCodeAt(i);
+      if (c === 92 && i + 1 < len) { out += clean.slice(i, i + 2); i += 2; continue; }
+      if (c === 96) {
+        let ticks = 1;
+        while (i + ticks < len && clean.charCodeAt(i + ticks) === 96) ticks++;
+        let j = i + ticks, found = -1;
+        while (j < len) {
+          if (clean.charCodeAt(j) === 96) {
+            let ct = 1;
+            while (j + ct < len && clean.charCodeAt(j + ct) === 96) ct++;
+            if (ct === ticks) { found = j + ct; break; }
+            j += ct;
+          } else j++;
+        }
+        if (found >= 0) { out += clean.slice(i, found); i = found; continue; }
+      }
+      if (c === 124) out += "\\|";
+      else out += clean[i];
+      i++;
+    }
+    return out;
+  }
+
+  function normalizeSeparator(cell) {
+    const t = (cell || "").trim();
+    const left = t.startsWith(":");
+    const right = t.endsWith(":");
+    if (left && right) return ":---:";
+    if (left) return ":---";
+    if (right) return "---:";
+    return "---";
+  }
+
+  function parseMarkdownTable(raw) {
+    const lines = raw.split(/\r?\n/);
+    if (lines.length < 2) return null;
+    const prefixMatch = lines[0].match(/^([ \t>]*(?:>[ \t]?)*)/);
+    let prefix = prefixMatch ? prefixMatch[1] : "";
+    if (prefix) {
+      for (let i = 1; i < lines.length; i++) {
+        if (!lines[i].startsWith(prefix)) { prefix = ""; break; }
+      }
+    }
+    const stripped = prefix ? lines.map(l => l.slice(prefix.length)) : lines;
+    const headers = splitTableRow(stripped[0]);
+    const sep = splitTableRow(stripped[1]);
+    const rows = [];
+    let cols = Math.max(1, headers.length, sep.length);
+    for (let i = 2; i < stripped.length; i++) {
+      if (!stripped[i].trim()) continue;
+      const cells = splitTableRow(stripped[i]);
+      if (cells.length > cols) cols = cells.length;
+      rows.push(cells);
+    }
+    while (headers.length < cols) headers.push("");
+    const alignments = [];
+    for (let c = 0; c < cols; c++) alignments.push(normalizeSeparator(sep[c]));
+    for (const r of rows) while (r.length < cols) r.push("");
+    return {prefix, headers, alignments, rows};
+  }
+
+  function serializeMarkdownTable(table, crlf) {
+    const nl = crlf ? "\r\n" : "\n";
+    const formatRow = cells => table.prefix + "| " + cells.map(sanitizeTableCell).join(" | ") + " |";
+    const out = [
+      formatRow(table.headers),
+      table.prefix + "| " + table.alignments.join(" | ") + " |"
+    ];
+    for (const r of table.rows) out.push(formatRow(r));
+    return out.join(nl);
+  }
+
+  function syncCurrentCellToTable(edit) {
+    if (!edit || edit.kind !== "table" || !edit.textarea) return;
+    const val = edit.textarea.value;
+    if (edit.rowIdx < 0) edit.table.headers[edit.colIdx] = val;
+    else if (edit.rowIdx < edit.table.rows.length) edit.table.rows[edit.rowIdx][edit.colIdx] = val;
+  }
+
+  function getTableCellElement(tableWrap, rowIdx, colIdx) {
+    const tableEl = tableWrap.querySelector("table");
+    if (!tableEl) return null;
+    if (rowIdx < 0) {
+      const tr = tableEl.querySelector("thead tr");
+      return tr ? tr.children[colIdx] || null : null;
+    }
+    const trs = tableEl.querySelectorAll("tbody tr");
+    const tr = trs[rowIdx];
+    return tr ? tr.children[colIdx] || null : null;
+  }
+
+  function restoreTableCellDom(edit) {
+    if (!edit || edit.kind !== "table" || !edit.cellEl) return;
+    syncCurrentCellToTable(edit);
+    const val = edit.rowIdx < 0 ? edit.table.headers[edit.colIdx] : edit.table.rows[edit.rowIdx][edit.colIdx];
+    const lineNum = edit.startLine + (edit.rowIdx < 0 ? 0 : edit.rowIdx + 2);
+    const env = {lineOffset: lineNum, editable: currentEditable, imageBase: currentImageBase};
+    edit.cellEl.innerHTML = md.renderInline(val || "", env);
+    edit.cellEl.classList.remove("editing-cell");
+    edit.cellEl = null;
+    edit.textarea = null;
+  }
+
+  function updateTableToolbarState(edit) {
+    if (!edit?.tools) return;
+    const delRow = edit.tools.querySelector('[data-table-action="del-row"]');
+    const delCol = edit.tools.querySelector('[data-table-action="del-col"]');
+    if (delRow) delRow.disabled = edit.rowIdx < 0 || edit.table.rows.length === 0;
+    if (delCol) delCol.disabled = edit.table.headers.length <= 1;
+  }
+
+  function mountTableCellEditor(edit, rowIdx, colIdx) {
+    if (edit.cellEl) restoreTableCellDom(edit);
+    const cols = edit.table.headers.length;
+    colIdx = Math.max(0, Math.min(cols - 1, colIdx));
+    rowIdx = Math.max(-1, Math.min(edit.table.rows.length - 1, rowIdx));
+    const cellEl = getTableCellElement(edit.tableWrap, rowIdx, colIdx);
+    if (!cellEl) return;
+    edit.rowIdx = rowIdx;
+    edit.colIdx = colIdx;
+    edit.cellEl = cellEl;
+    const val = rowIdx < 0 ? edit.table.headers[colIdx] : edit.table.rows[rowIdx][colIdx];
+    const textarea = document.createElement("textarea");
+    textarea.className = "inline-editor cell-editor";
+    textarea.rows = 1;
+    textarea.spellcheck = false;
+    textarea.setAttribute("aria-label", rowIdx < 0 ? "Edit table header" : "Edit table cell");
+    textarea.value = val || "";
+    edit.textarea = textarea;
+    cellEl.classList.add("editing-cell");
+    cellEl.replaceChildren(textarea);
+    sizeTextarea(textarea);
+    updateTableToolbarState(edit);
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+
+    textarea.addEventListener("input", () => {
+      sizeTextarea(textarea);
+      syncActiveEdit();
+    });
+    textarea.addEventListener("keydown", event => {
+      if (event.key === "Escape" || ((event.ctrlKey || event.metaKey) && event.key === "Enter")) {
+        event.preventDefault();
+        commitEdit();
+      } else if (event.key === "Tab") {
+        event.preventDefault();
+        const totalCols = edit.table.headers.length;
+        let nr = edit.rowIdx, nc = edit.colIdx + (event.shiftKey ? -1 : 1);
+        if (nc >= totalCols) { nc = 0; nr++; }
+        else if (nc < 0) { nc = totalCols - 1; nr--; }
+        if (nr >= edit.table.rows.length) {
+          addTableRow(edit, edit.table.rows.length, 0);
+        } else if (nr >= -1) {
+          mountTableCellEditor(edit, nr, nc);
+        }
+      } else if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        if (edit.rowIdx + 1 < edit.table.rows.length) {
+          mountTableCellEditor(edit, edit.rowIdx + 1, edit.colIdx);
+        } else {
+          addTableRow(edit, edit.table.rows.length, edit.colIdx);
+        }
+      }
+    });
+    textarea.addEventListener("blur", () => {
+      queueMicrotask(() => {
+        if (activeEdit === edit && edit.textarea === textarea && document.activeElement !== textarea) {
+          commitEdit();
+        }
+      });
+    });
+  }
+
+  function rebuildTableDom(edit) {
+    const tableEl = edit.tableWrap.querySelector("table");
+    if (!tableEl) return;
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    for (let c = 0; c < edit.table.headers.length; c++) {
+      const th = document.createElement("th");
+      th.innerHTML = md.renderInline(edit.table.headers[c] || "", {editable: currentEditable, imageBase: currentImageBase});
+      htr.append(th);
+    }
+    thead.append(htr);
+    const tbody = document.createElement("tbody");
+    for (let r = 0; r < edit.table.rows.length; r++) {
+      const tr = document.createElement("tr");
+      for (let c = 0; c < edit.table.headers.length; c++) {
+        const td = document.createElement("td");
+        td.innerHTML = md.renderInline(edit.table.rows[r][c] || "", {editable: currentEditable, imageBase: currentImageBase});
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    tableEl.replaceChildren(thead, tbody);
+    edit.cellEl = null;
+    edit.textarea = null;
+  }
+
+  function addTableRow(edit, insertAt, focusCol) {
+    syncCurrentCellToTable(edit);
+    const blank = new Array(edit.table.headers.length).fill("");
+    edit.table.rows.splice(insertAt, 0, blank);
+    rebuildTableDom(edit);
+    syncActiveEdit();
+    mountTableCellEditor(edit, insertAt, focusCol);
+  }
+
+  function deleteTableRow(edit) {
+    if (edit.rowIdx < 0 || edit.table.rows.length === 0) return;
+    syncCurrentCellToTable(edit);
+    edit.table.rows.splice(edit.rowIdx, 1);
+    const nextRow = Math.min(edit.rowIdx, edit.table.rows.length - 1);
+    rebuildTableDom(edit);
+    syncActiveEdit();
+    mountTableCellEditor(edit, nextRow, edit.colIdx);
+  }
+
+  function addTableColumn(edit) {
+    syncCurrentCellToTable(edit);
+    const at = edit.colIdx + 1;
+    edit.table.headers.splice(at, 0, "Column " + (edit.table.headers.length + 1));
+    edit.table.alignments.splice(at, 0, "---");
+    for (const r of edit.table.rows) r.splice(at, 0, "");
+    rebuildTableDom(edit);
+    syncActiveEdit();
+    mountTableCellEditor(edit, edit.rowIdx, at);
+  }
+
+  function deleteTableColumn(edit) {
+    if (edit.table.headers.length <= 1) return;
+    syncCurrentCellToTable(edit);
+    const at = edit.colIdx;
+    edit.table.headers.splice(at, 1);
+    edit.table.alignments.splice(at, 1);
+    for (const r of edit.table.rows) r.splice(at, 1);
+    const nextCol = Math.min(at, edit.table.headers.length - 1);
+    rebuildTableDom(edit);
+    syncActiveEdit();
+    mountTableCellEditor(edit, edit.rowIdx, nextCol);
+  }
+
+  function toggleCellCheckbox(edit) {
+    if (!edit.textarea) return;
+    const v = edit.textarea.value;
+    let next;
+    if (/^\[ \]\s?/.test(v)) next = v.replace(/^\[ \]/, "[x]");
+    else if (/^\[[xX]\]\s?/.test(v)) next = v.replace(/^\[[xX]\]\s?/, "");
+    else next = "[ ] " + v;
+    edit.textarea.value = next;
+    sizeTextarea(edit.textarea);
+    syncActiveEdit();
+    edit.textarea.focus();
+    edit.textarea.setSelectionRange(next.length, next.length);
+  }
+
+  function openTableCellEdit(tableWrap, rowIdx, colIdx) {
+    if (!currentEditable) return;
+    if (activeEdit && activeEdit.kind === "table" && activeEdit.tableWrap === tableWrap) {
+      mountTableCellEditor(activeEdit, rowIdx, colIdx);
+      return;
+    }
+    if (activeEdit) commitEdit();
+    flushMarkFlips();
+    ensureLineIndex();
+    const spec = tableWrap.dataset.tableSrc;
+    if (!spec) return;
+    const colon = spec.indexOf(":");
+    const startLine = Number(spec.slice(0, colon));
+    const endLine = Number(spec.slice(colon + 1));
+    if (!(startLine >= 0 && endLine > startLine && endLine < lineStarts.length)) return;
+    const srcStart = lineStarts[startLine];
+    const srcStartBytes = lineByteStarts[startLine];
+    let srcEnd = lineStarts[endLine];
+    if (srcEnd > srcStart && currentMarkdown.charCodeAt(srcEnd - 1) === 10) srcEnd--;
+    if (srcEnd > srcStart && currentMarkdown.charCodeAt(srcEnd - 1) === 13) srcEnd--;
+    const raw = currentMarkdown.slice(srcStart, srcEnd);
+    if (raw.length > 65536) return;
+    const table = parseMarkdownTable(raw);
+    if (!table) {
+      openInlineEdit(tableWrap, false, spec);
+      return;
+    }
+
+    const tools = document.createElement("div");
+    tools.className = "table-tools";
+    tools.setAttribute("role", "toolbar");
+    tools.setAttribute("aria-label", "Table editor");
+    const buttons = [
+      ["add-row", "+ Row", "Add table row"],
+      ["del-row", "− Row", "Remove current row"],
+      ["add-col", "+ Col", "Add table column"],
+      ["del-col", "− Col", "Remove current column"],
+      ["checkbox", "☐", "Toggle checkbox in cell"],
+      ["raw", "Raw", "Edit full table Markdown"],
+      ["done", "Done", "Finish editing table"]
+    ];
+    for (const [action, label, aria] of buttons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.tableAction = action;
+      btn.textContent = label;
+      btn.title = aria;
+      btn.setAttribute("aria-label", aria);
+      tools.append(btn);
+    }
+    tools.addEventListener("pointerdown", e => { if (e.target.closest("button")) e.preventDefault(); });
+    tools.addEventListener("mousedown", e => { if (e.target.closest("button")) e.preventDefault(); });
+    tools.addEventListener("click", e => {
+      const btn = e.target.closest("button[data-table-action]");
+      if (!btn || !activeEdit || activeEdit.kind !== "table") return;
+      const action = btn.dataset.tableAction;
+      if (action === "add-row") addTableRow(activeEdit, activeEdit.rowIdx < 0 ? 0 : activeEdit.rowIdx + 1, activeEdit.colIdx);
+      else if (action === "del-row") deleteTableRow(activeEdit);
+      else if (action === "add-col") addTableColumn(activeEdit);
+      else if (action === "del-col") deleteTableColumn(activeEdit);
+      else if (action === "checkbox") toggleCellCheckbox(activeEdit);
+      else if (action === "raw") {
+        const lineSpec = activeEdit.startLine + ":" + (activeEdit.startLine + countLines(activeEdit.synced));
+        commitEdit();
+        const freshWrap = output.querySelector('.table-scroll[data-table-src="' + lineSpec + '"]');
+        if (freshWrap) openInlineEdit(freshWrap, false, lineSpec);
+      } else if (action === "done") {
+        commitEdit();
+      }
+    });
+    tableWrap.after(tools);
+
+    const edit = {
+      kind: "table", tableWrap, tools, table,
+      blockEl: tableWrap, cellEl: null, textarea: null, wrapper: null, hiddenNodes: null,
+      rowIdx, colIdx, startLine, endLine, srcStart, srcEnd, srcStartBytes,
+      original: raw, synced: raw, appendMode: false, appendPrefix: "",
+      dirtyMarkdown: false, charDelta: 0, byteDelta: 0, committing: false
+    };
+    activeEdit = edit;
+    mountTableCellEditor(edit, rowIdx, colIdx);
   }
 
   function countLines(text) {
@@ -684,10 +1230,10 @@
   }
 
   function canSurgicalPatch(edit) {
-    if (edit.appendMode || !edit.synced.trim()) return false;
+    if (edit.kind === "table" || edit.appendMode || !edit.synced.trim()) return false;
     const el = edit.blockEl;
     const tag = el.tagName;
-    if (tag === "TR" || tag === "PRE" || el.classList.contains("diagram")) return false;
+    if (tag === "TR" || tag === "PRE" || el.classList.contains("diagram") || el.classList.contains("table-scroll")) return false;
     if (tag === "LI") {
       // Only surgically patch top-level list items without nested sublists.
       const list = el.parentElement;
@@ -701,6 +1247,11 @@
   }
 
   function restoreEditDom(edit) {
+    if (edit.kind === "table") {
+      if (edit.tools) edit.tools.remove();
+      restoreTableCellDom(edit);
+      return;
+    }
     if (edit.wrapper) edit.wrapper.remove();
     else edit.textarea.remove();
     if (edit.hiddenNodes) {
@@ -716,7 +1267,7 @@
   function rerenderPreservingScroll() {
     flushMarkFlips();
     const scrollY = window.scrollY;
-    const promise = renderDom(currentMarkdown, currentTheme, currentDirectPan, currentEditable);
+    const promise = renderDom(currentMarkdown, currentTheme, currentDirectPan, currentEditable, currentImageBase);
     window.scrollTo(0, scrollY);
     return promise;
   }
@@ -730,13 +1281,18 @@
     flushActiveEditMarkdown(edit);
 
     if (edit.synced === edit.original) {
+      if (edit.kind === "table") {
+        rerenderPreservingScroll();
+        return {rerendered: true, afterLine: edit.endLine, lineDelta: 0};
+      }
       restoreEditDom(edit);
       return {rerendered: false, afterLine: edit.endLine, lineDelta: 0};
     }
     const newLineCount = countLines(edit.synced);
     const lineDelta = edit.appendMode ? 0 : newLineCount - (edit.endLine - edit.startLine);
+    if (edit.kind === "table" && edit.tools) edit.tools.remove();
     if (canSurgicalPatch(edit)) {
-      const env = {lineOffset: edit.startLine, editable: currentEditable};
+      const env = {lineOffset: edit.startLine, editable: currentEditable, imageBase: currentImageBase};
       const html = md.render(edit.synced, env);
       const temp = document.createElement("template");
       temp.innerHTML = html;
@@ -761,7 +1317,7 @@
     return {rerendered: true, afterLine: edit.endLine, lineDelta};
   }
 
-  function openInlineEdit(blockEl, appendMode = false) {
+  function openInlineEdit(blockEl, appendMode = false, explicitSpec = null) {
     if (!currentEditable) return;
     if (activeEdit) commitEdit();
     flushMarkFlips();
@@ -770,7 +1326,7 @@
     let raw = "", appendPrefix = "";
     ensureLineIndex();
     if (!appendMode) {
-      const spec = blockEl.dataset.src;
+      const spec = explicitSpec || blockEl.dataset.src || blockEl.dataset.tableSrc;
       if (!spec) return;
       const colon = spec.indexOf(":");
       startLine = Number(spec.slice(0, colon));
@@ -862,7 +1418,7 @@
     });
   }
 
-  function renderDom(markdown, theme, directPan, editable) {
+  function renderDom(markdown, theme, directPan, editable, imageBase = "") {
     const version = ++revision;
     activeEdit = null;
     drag = gesture = directDrag = queued = null;
@@ -870,6 +1426,7 @@
     currentTheme = theme;
     currentDirectPan = directPan;
     currentEditable = editable;
+    currentImageBase = imageBase || "";
     hasRendered = true;
     hasCrlf = detectCrlf(markdown);
     isAscii = null;
@@ -877,7 +1434,7 @@
     lineByteStarts = null;
     if (pendingMarkFlips) pendingMarkFlips.clear();
     output.classList.toggle("editable", editable);
-    const html = md.render(markdown, {editable});
+    const html = md.render(markdown, {editable, imageBase: currentImageBase});
     output.innerHTML = html || (editable ? '<p class="inline-placeholder">Tap to start writing…</p>' : "");
     if (markdown.includes("|")) {
       for (const table of output.querySelectorAll("table")) breakLongTokens(table);
@@ -914,8 +1471,10 @@
   function render(markdown, colors = {}, directPan = false) {
     const theme = applyTheme(colors);
     const editable = colors.editable === undefined ? hostCanEdit() : !!colors.editable;
+    const imageBase = typeof colors.imageBase === "string" ? colors.imageBase : currentImageBase;
     // Theme/font-only repaint: CSS custom properties already recolor all HTML without re-parsing.
-    if (hasRendered && !hasDiagrams && !activeEdit && directPan === currentDirectPan && editable === currentEditable) {
+    if (hasRendered && !hasDiagrams && !activeEdit && directPan === currentDirectPan &&
+        editable === currentEditable && imageBase === currentImageBase) {
       if (markdown === null) {
         currentTheme = theme;
         return Promise.resolve();
@@ -930,17 +1489,34 @@
       if (!hasRendered) return Promise.resolve();
       flushMarkFlips();
       if (activeEdit) { syncActiveEdit(); flushActiveEditMarkdown(activeEdit); }
-      return renderDom(currentMarkdown, theme, currentDirectPan, editable);
+      return renderDom(currentMarkdown, theme, currentDirectPan, editable, imageBase);
     }
-    return renderDom(markdown, theme, directPan, editable);
+    return renderDom(markdown, theme, directPan, editable, imageBase);
+  }
+
+  function scrollToHeading(fragment) {
+    if (!fragment) { window.scrollTo(0, 0); return true; }
+    try {
+      const decoded = decodeURIComponent(fragment);
+      let target = document.getElementById("heading-" + decoded);
+      if (!target) {
+        const slug = decoded.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s+/g, "-");
+        target = document.getElementById("heading-" + slug);
+      }
+      if (target) { target.scrollIntoView(); return true; }
+    } catch { /* Malformed fragment. */ }
+    return false;
   }
 
   // Checkbox toggle: 1-byte surgical update, O(1) line->byte lookup, zero DOM rebuild, zero scroll jump.
+  // Works for both standard list checklists and checkboxes inside Markdown tables.
   output.addEventListener("change", event => {
     const box = event.target;
     if (!box?.classList?.contains("task-box")) return;
     if (!currentEditable) { box.checked = !box.checked; return; }
     const checked = box.checked;
+    const isTableBox = box.dataset.taskOcc !== undefined;
+    const occ = isTableBox ? Number(box.dataset.taskOcc) : -1;
     const commit = activeEdit ? commitEdit() : null;
     let lineNum = Number(box.dataset.taskLine);
     if (commit?.rerendered && lineNum >= commit.afterLine) lineNum += commit.lineDelta;
@@ -950,20 +1526,25 @@
     let le = lineStarts[lineNum + 1];
     if (le > ls && currentMarkdown.charCodeAt(le - 1) === 10) le--;
     if (le > ls && currentMarkdown.charCodeAt(le - 1) === 13) le--;
-    const idx = findTaskMarkIndex(currentMarkdown, ls, le);
+    const idx = isTableBox
+      ? findTableTaskMarkIndex(currentMarkdown, ls, le, occ)
+      : findTaskMarkIndex(currentMarkdown, ls, le);
     if (idx < 0) return;
     const nextChar = checked ? "x" : " ";
     const byteOffset = lineByteStarts[lineNum] + utf8ByteLengthRange(currentMarkdown, ls, idx);
     if (!pendingMarkFlips) pendingMarkFlips = new Map();
     pendingMarkFlips.set(idx, nextChar);
     if (commit?.rerendered) {
-      const live = output.querySelector('.task-box[data-task-line="' + lineNum + '"]');
+      const sel = isTableBox
+        ? '.task-box[data-task-line="' + lineNum + '"][data-task-occ="' + occ + '"]'
+        : '.task-box[data-task-line="' + lineNum + '"]';
+      const live = output.querySelector(sel);
       if (live) live.checked = checked;
     }
     notifyEdit(byteOffset, 1, nextChar, false);
   });
 
-  // Keep document navigation inside the sandboxed preview and route block taps to inline edit.
+  // Keep document navigation inside the sandboxed preview and route block/table taps to inline edit.
   output.addEventListener("click", event => {
     const control = event.target.closest?.("[data-zoom]");
     if (control) return zoomControl(control);
@@ -973,14 +1554,15 @@
       if (box) openInlineEdit(box, false);
       return;
     }
-    if (event.target.closest?.(".task-box, .inline-editor, summary, .diagram-view")) return;
+    if (event.target.closest?.(".task-box, .inline-editor, .table-tools, summary, .diagram-view")) return;
     const link = event.target.closest?.("a");
     if (link) {
       event.preventDefault();
       const href = link.getAttribute("href") || "";
       if (href.startsWith("#")) {
-        try { document.getElementById("heading-" + decodeURIComponent(href.slice(1)))?.scrollIntoView(); }
-        catch { /* Malformed fragment. */ }
+        scrollToHeading(href.slice(1));
+      } else if (window.slateHost && typeof window.slateHost.openLink === "function") {
+        window.slateHost.openLink(href);
       }
       return;
     }
@@ -991,6 +1573,18 @@
       openInlineEdit(null, true);
       return;
     }
+    const cell = event.target.closest?.("th, td");
+    const tableWrap = cell?.closest?.(".table-scroll[data-table-src]");
+    if (cell && tableWrap) {
+      const tr = cell.parentElement;
+      const colIdx = Array.prototype.indexOf.call(tr.children, cell);
+      let rowIdx = -1;
+      if (tr.parentElement && tr.parentElement.tagName === "TBODY") {
+        rowIdx = Array.prototype.indexOf.call(tr.parentElement.children, tr);
+      }
+      openTableCellEdit(tableWrap, rowIdx, colIdx);
+      return;
+    }
     const block = event.target.closest?.("[data-src]");
     if (block) {
       openInlineEdit(block, false);
@@ -999,9 +1593,48 @@
     }
   });
 
+  function insertBlock(kind) {
+    if (!currentEditable) return false;
+    if (activeEdit) commitEdit();
+    flushMarkFlips();
+    ensureLineIndex();
+    const nl = hasCrlf ? "\r\n" : "\n";
+    const sep = currentMarkdown.length === 0 ? "" : (currentMarkdown.endsWith("\n\n") || currentMarkdown.endsWith("\r\n\r\n") ? "" : (currentMarkdown.endsWith("\n") ? nl : nl + nl));
+    if (kind === "task") {
+      openInlineEdit(null, true);
+      if (activeEdit && activeEdit.textarea) {
+        activeEdit.textarea.value = "- [ ] ";
+        sizeTextarea(activeEdit.textarea);
+        syncActiveEdit();
+        activeEdit.textarea.focus();
+        activeEdit.textarea.setSelectionRange(6, 6);
+      }
+      return true;
+    }
+    if (kind === "table") {
+      const snippet = sep + "| Column 1 | Column 2 |" + nl + "| --- | --- |" + nl + "| [ ] Task 1 |  |" + nl;
+      const byteOffset = lineByteStarts[lineByteStarts.length - 1];
+      currentMarkdown += snippet;
+      lineStarts = null;
+      lineByteStarts = null;
+      notifyEdit(byteOffset, 0, snippet, false);
+      renderDom(currentMarkdown, currentTheme, currentDirectPan, currentEditable, currentImageBase);
+      const wraps = output.querySelectorAll(".table-scroll[data-table-src]");
+      const lastWrap = wraps[wraps.length - 1];
+      if (lastWrap) {
+        lastWrap.scrollIntoView({block: "center"});
+        openTableCellEdit(lastWrap, 0, 0);
+      }
+      return true;
+    }
+    return false;
+  }
+
   window.slatePreview = {
     render,
     commit: commitEdit,
+    scrollToHeading,
+    insertBlock,
     getMarkdown: () => {
       flushMarkFlips();
       if (activeEdit) { syncActiveEdit(); flushActiveEditMarkdown(activeEdit); }

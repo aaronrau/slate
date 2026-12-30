@@ -10,6 +10,11 @@ struct SlateDocument {
     mutable char error[512] = {};
 };
 
+const slate::Document& slate_document_core(const SlateDocument* doc) {
+    if (!doc) throw std::invalid_argument("Missing document handle");
+    return doc->core;
+}
+
 namespace {
 template<class Action>
 bool attempt(const SlateDocument* doc, Action action) noexcept {
